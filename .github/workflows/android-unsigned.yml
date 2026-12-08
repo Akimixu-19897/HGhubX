@@ -1,0 +1,129 @@
+name: Build Unsigned Android
+run-name: "Unsigned Android · ${{ github.ref_name }} (${{ inputs.abi }})"
+
+# Fork-only build artifact. Signing stays on the owner's machine; no Release is published.
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: "Android 架构（手机通常选 aarch64）"
+        type: choice
+        required: true
+        default: aarch64
+        options: [aarch64, armv7, x86_64]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unsigned-android-${{ github.ref }}-${{ inputs.abi }}
+  cancel-in-progress: true
+
+env:
+  CI: "true"
+
+jobs:
+  build:
+    name: Unsigned APK (${{ inputs.abi }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TARGET_ABI: ${{ inputs.abi }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: 校验构建架构
+        run: |
+          case "$TARGET_ABI" in
+            aarch64|armv7|x86_64) ;;
+            *) echo "::error::不支持的 Android 架构"; exit 1 ;;
+          esac
+      - uses: ./.github/actions/setup-node-pnpm
+        with:
+          cache: "false"
+      - uses: ./.github/actions/setup-android-sdk
+        with:
+          gradle-cache-key: unsigned-android-gradle-v1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ inputs.abi == 'armv7' && 'armv7-linux-androideabi' || format('{0}-linux-android', inputs.abi) }}
+      - uses: swatinem/rust-cache@v2.9.3
+        continue-on-error: true
+        timeout-minutes: 8
+        with:
+          workspaces: src-tauri -> target
+          prefix-key: unsigned-android-rust-v1
+          key: ${{ inputs.abi }}
+      - name: 校验版本
+        id: version
+        run: |
+          set -euo pipefail
+          node scripts/check-version-sync.mjs --target standard
+          node -e 'const fs = require("node:fs"); const c = require("./src-tauri/tauri.conf.json"); fs.appendFileSync(process.env.GITHUB_OUTPUT, "version_code=" + c.bundle.android.versionCode + "\napplication_id=" + c.identifier + "\n");'
+          VERSION="$(node -p 'require("./package.json").version')"
+          if [[ ! "$VERSION" =~ ^[0-9]+[.][0-9]+[.][0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]; then
+            echo "::error::版本格式无效"; exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: 生成 Android 工程
+        run: pnpm tauri android init --ci
+      - name: 编译未签名 APK
+        run: pnpm tauri android build --apk --split-per-abi --target "$TARGET_ABI"
+      - name: 校验并收集未签名 APK
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          APPLICATION_ID: ${{ steps.version.outputs.application_id }}
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/36.0.0"
+          for tool in apksigner zipalign aapt2; do test -x "$BT/$tool"; done
+          mkdir -p artifacts
+          count=0
+          while IFS= read -r -d '' apk; do
+            count=$((count + 1))
+            if [ "$count" -gt 1 ]; then
+              echo "::error::单架构构建返回多个 APK，拒绝覆盖产物"; exit 1
+            fi
+            if "$BT/apksigner" verify "$apk" >/dev/null 2>&1; then
+              echo "::error::预期未签名 APK，但产物已签名"; exit 1
+            fi
+            "$BT/zipalign" -c -P 16 4 "$apk"
+            python3 - "$apk" "$BT/aapt2" <<'PY'
+          import json, os, re, subprocess, sys, zipfile
+          apk, aapt2 = sys.argv[1:]
+          with zipfile.ZipFile(apk) as archive:
+              if archive.testzip() is not None:
+                  raise SystemExit("Invalid APK archive")
+              if any(re.fullmatch(r"META-INF/[^/]+[.](SF|RSA|DSA|EC)", n, re.I) for n in archive.namelist()):
+                  raise SystemExit("Unexpected JAR signature metadata")
+              with open(apk, "rb") as source:
+                  source.seek(max(0, archive.start_dir - 16))
+                  if source.read(16) == b"APK Sig Block 42":
+                      raise SystemExit("Unexpected APK signing block")
+          badging = subprocess.check_output([aapt2, "dump", "badging", apk], text=True)
+          package = re.search(r"^package: name='([^']+)' versionCode='([^']+)' versionName='([^']+)'", badging, re.M)
+          expected = (os.environ["APPLICATION_ID"], os.environ["VERSION_CODE"], os.environ["VERSION"])
+          if package is None or package.groups() != expected:
+              raise SystemExit("APK package/version does not match source configuration")
+          native = re.search(r"^native-code:(.*)$", badging, re.M)
+          expected_abi = {"aarch64": "arm64-v8a", "armv7": "armeabi-v7a", "x86_64": "x86_64"}[os.environ["TARGET_ABI"]]
+          if native is None or re.findall(r"'([^']+)'", native.group(1)) != [expected_abi]:
+              raise SystemExit("APK ABI does not match requested architecture")
+          print(json.dumps({"application_id": expected[0], "version_code": expected[1], "version": expected[2], "abi": expected_abi, "unsigned": True}))
+          PY
+            output="artifacts/HGhubX_${VERSION}_${TARGET_ABI}_unsigned.apk"
+            cp "$apk" "$output"
+            "$BT/aapt2" dump badging "$output" | grep -E "^(package:|minSdkVersion:|sdkVersion:|targetSdkVersion:|native-code:)"
+          done < <(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*-release*.apk' -print0)
+          if [ "$count" -ne 1 ]; then echo "::error::没有找到预期 APK"; exit 1; fi
+          printf 'commit=%s\nversion=%s\nabi=%s\nunsigned=true\n' "$GITHUB_SHA" "$VERSION" "$TARGET_ABI" > artifacts/BUILD-INFO.txt
+          (cd artifacts && sha256sum *.apk > SHA256SUMS.txt)
+          echo "未签名构建完成。下载后用原安装密钥签名，核验签名后再覆盖安装。" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-unsigned-${{ inputs.abi }}
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 14

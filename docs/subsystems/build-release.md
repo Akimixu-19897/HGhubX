@@ -125,6 +125,29 @@ workflow。它不负责产品功能；签名与产物上传由受保护的 GitHu
      `prerelease` 时标为 Pre-release）。TV 客户端通过 `check_update(edition="tv")` 读取该 Release 资产摘要与大小，
      校验 SHA-256 后由系统安装器覆盖升级。
 
+## Fork 本地签名构建（可选）
+
+[`android-unsigned.yml`](../../.github/workflows/android-unsigned.yml) 是独立的手动构建入口，
+用于不向 GitHub 上传 Android 私钥的 Fork。它不修改正式 `release.yml` 的签名要求，不响应
+push、PR 或 tag，也不发布 Release。每次只构建选中的 `aarch64`、`armv7` 或 `x86_64` 架构。
+
+- 复用当前的 `setup-node-pnpm` 与 `setup-android-sdk`：Node 22、pnpm 12、JDK 17、SDK 36、
+  Build-Tools 36.0.0 与 NDK 28.2.13676358；保留锁文件、完整构建类型检查和原工具下载来源。
+- 使用独立的 Rust/Gradle 缓存前缀，只申请 `contents: read`，不读取签名 secrets。
+- 构建后确认 APK 未签名、对齐与包信息可读；产物 `android-unsigned-<abi>` 包含
+  `HGhubX_<version>_<abi>_unsigned.apk`、`SHA256SUMS.txt` 与记录源提交的 `BUILD-INFO.txt`，保留 14 天；
+  包名、版本号、Android `versionCode` 与 ABI 必须和本次源配置一致。
+- 新增工作流需先出现在仓库默认分支并被 GitHub 注册，才能从 Actions 页面或 CLI 手动调用：
+
+  ```sh
+  gh workflow run android-unsigned.yml --ref YOUR_BRANCH -f abi=aarch64
+  gh run download RUN_ID -n android-unsigned-aarch64 -D ./unsigned-apk
+  ```
+
+下载的未签名 APK 不能直接安装；在本机核对 SHA-256 后，使用原安装密钥签名，并比较新旧
+签名证书指纹，再执行覆盖安装。私钥、口令与本机代理配置不得提交到仓库。此工作流未修改
+应用更新器；自行签名版本能否覆盖官方版本，取决于双方签名身份，不能仅凭版本号判断。
+
 ## 客户端更新
 
 - 标准版与 TV 版分别检查自己的正式发布。标准版在用户同意使用协议后检查，不依赖登录或导入视频源；
