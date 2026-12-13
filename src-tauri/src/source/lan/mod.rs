@@ -24,16 +24,17 @@ use crypto::{
     EphemeralKeypair, ReplayCache, SessionCipher,
 };
 use discovery::{
-    bind_udp_discovery_socket, decode_v2_beacon, detect_lan_ipv4, detect_lan_ipv4s_with_diag,
-    encode_v2_beacon, is_allowed_lan_ipv4, is_allowed_lan_peer_ip, send_bye_burst,
-    send_discovery_pulse, set_platform_lan_interfaces, LanBeaconPacket, PlatformLanInterfaceInput,
-    DISCOVERY_UDP_PORT, DISCOVERY_V1_MAGIC, PREFERRED_TCP_PORT,
+    bind_udp_discovery_socket, decode_v2_beacon, detect_lan_ipv4, detect_lan_ipv4s_with_diag_async,
+    encode_v2_beacon, invalidate_lan_interface_cache, is_allowed_lan_ipv4, is_allowed_lan_peer_ip,
+    send_bye_burst, send_discovery_pulse, set_platform_lan_interfaces, LanBeaconPacket,
+    PlatformLanInterfaceInput, DISCOVERY_UDP_PORT, DISCOVERY_V1_MAGIC, PREFERRED_TCP_PORT,
 };
 use http::{
     handle_tcp_connection, post_encrypted_rpc, post_lan_http_bytes, IpRateLimiter,
     V2ByeRequest, V2CatalogResponse, V2ConnectPollBody, V2ConnectRequestBody,
-    V2LibrarySyncResponse, V2SourcePkgRequest, V2SourcePkgResponse, V2SourcePushRequest,
-    V2SourcePushResponse, WirePeerIdentity, PENDING_REQUEST_TTL,
+    V2LibrarySyncResponse, V2SourceCookiesPushRequest, V2SourceCookiesPushResponse,
+    V2SourcePkgRequest, V2SourcePkgResponse, V2SourcePushRequest, V2SourcePushResponse,
+    WirePeerIdentity, PENDING_REQUEST_TTL,
 };
 use legacy::{LanPushSession, LanPushStatus, TvSyncEnvelope};
 use once_cell::sync::Lazy;
@@ -48,8 +49,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use sync::{
     build_peer_catalog, import_source_package_local, sanitize_lan_sync_payload,
-    validate_handoff_payload, LanConnectResult, LanDiscoveredPeer, LanHandoffPayload,
-    LanHandoffResult, LanOutgoingSas, LanPeerCatalog, LanSessionClosedEvent,
+    validate_handoff_payload, LanConnectResult, LanCookiePushReport, LanDiscoveredPeer,
+    LanHandoffPayload, LanHandoffResult, LanOutgoingSas, LanPeerCatalog, LanSessionClosedEvent,
     LanSessionConnectedEvent, LanSessionInfo, LanSourceTransferFailure, LanSourceTransferReport,
     LanSyncPayload, LanSyncStateResult, LocalImportOutcome, TvSyncData,
 };
@@ -66,6 +67,44 @@ const ACTIVE_PROBE_BACKOFF_SECS: [u64; 4] = [2, 5, 15, 30];
 const PASSIVE_MAINTENANCE_SECS: u64 = 60;
 const DISCOVER_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(800);
 const MAX_ACTIVE_SESSIONS: usize = 8;
+const UDP_RECV_MAX_CONSECUTIVE_ERRS: u8 = 5;
+const UDP_RECV_ERR_BACKOFF_MS: [u64; 3] = [50, 200, 500];
+const IOS_FULL_SWEEP_INTERVAL_EMPTY: Duration = Duration::from_secs(30);
+const IOS_FULL_SWEEP_INTERVAL_WITH_PEERS: Duration = Duration::from_secs(105);
+
+fn is_fatal_udp_recv_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::InvalidInput
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        err.raw_os_error(),
+        Some(
+            libc::EBADF
+                | libc::ENOTSOCK
+                | libc::ENOTCONN
+                | libc::EINVAL
+                | libc::ENETDOWN
+                | libc::ENETRESET
+                | libc::EPIPE
+        )
+    ) {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    if matches!(
+        err.raw_os_error(),
+        Some(10009 | 10022 | 10038 | 10050 | 10052 | 10057)
+    ) {
+        return true;
+    }
+    false
+}
 
 /* ───────────────────── Event Sink (Production Tauri + Test Collector) ───────────────────── */
 
@@ -287,6 +326,14 @@ impl LanRuntime {
         *g = sink;
     }
 
+    pub(crate) fn tauri_app_handle(&self) -> Option<AppHandle> {
+        let sink = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+        match &*sink {
+            LanEventSink::Tauri(app) => Some(app.clone()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn emit_json<T: Serialize>(&self, event: &str, payload: &T) {
         let sink = self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
         sink.emit_json(event, payload);
@@ -362,7 +409,13 @@ impl LanRuntime {
             edition: cfg.edition,
             app_version: cfg.app_version,
             port: cfg.tcp_port,
-            caps: vec!["sources".into(), "library".into(), "prefs".into(), "handoff".into()],
+            caps: vec![
+                "sources".into(),
+                "library".into(),
+                "prefs".into(),
+                "handoff".into(),
+                "cookies".into(),
+            ],
         }
     }
 
@@ -908,6 +961,8 @@ impl LanRuntime {
             let mut buf = [0u8; 1024];
             let mut backoff_idx: usize = 0;
             let mut burst_pending = active_probe;
+            let mut consecutive_recv_errs: u8 = 0;
+            let mut last_ios_sweep = active_probe.then(Instant::now);
             // Disarmed (`None`) in passive mode with empty `seen_peers` so idle background
             // listening registers zero Tokio timers and causes zero periodic wakeups.
             let mut timer: Option<Pin<Box<tokio::time::Sleep>>> =
@@ -922,6 +977,7 @@ impl LanRuntime {
                             if reset {
                                 backoff_idx = 0;
                                 burst_pending = false;
+                                last_ios_sweep = Some(Instant::now());
                             }
                         } else {
                             backoff_idx = 0;
@@ -945,7 +1001,17 @@ impl LanRuntime {
                                 }
                                 if let Ok(probe) = rt.build_beacon_bytes("probe") {
                                     let known = rt.known_peer_ipv4s();
-                                    let _ = send_discovery_pulse(&sock_loop, &probe, &known, true, true).await;
+                                    let min_sweep_gap = if rt.has_seen_peers() {
+                                        IOS_FULL_SWEEP_INTERVAL_WITH_PEERS
+                                    } else {
+                                        IOS_FULL_SWEEP_INTERVAL_EMPTY
+                                    };
+                                    let ios_sweep = last_ios_sweep
+                                        .is_none_or(|ts| ts.elapsed() >= min_sweep_gap);
+                                    let _ = send_discovery_pulse(&sock_loop, &probe, &known, true, ios_sweep).await;
+                                    if ios_sweep {
+                                        last_ios_sweep = Some(Instant::now());
+                                    }
                                 }
                                 backoff_idx = (backoff_idx + 1).min(ACTIVE_PROBE_BACKOFF_SECS.len() - 1);
                             }
@@ -955,20 +1021,48 @@ impl LanRuntime {
                         timer = arm_udp_timer(&rt, backoff_idx, burst_pending);
                     }
                     pkt = sock_loop.recv_from(&mut buf) => {
-                        let Ok((len, src_addr)) = pkt else { continue; };
-                        rt.handle_udp_packet(&sock_loop, &buf[..len], src_addr).await;
-                        if !rt.is_discoverable() {
-                            let has_seen = rt.has_seen_peers();
-                            if has_seen && timer.is_none() {
-                                timer = Some(Box::pin(tokio::time::sleep(
-                                    Duration::from_secs(PASSIVE_MAINTENANCE_SECS),
-                                )));
-                            } else if !has_seen && timer.is_some() {
-                                timer = None;
+                        match pkt {
+                            Ok((len, src_addr)) => {
+                                consecutive_recv_errs = 0;
+                                rt.handle_udp_packet(&sock_loop, &buf[..len], src_addr).await;
+                                if !rt.is_discoverable() {
+                                    let has_seen = rt.has_seen_peers();
+                                    if has_seen && timer.is_none() {
+                                        timer = Some(Box::pin(tokio::time::sleep(
+                                            Duration::from_secs(PASSIVE_MAINTENANCE_SECS),
+                                        )));
+                                    } else if !has_seen && timer.is_some() {
+                                        timer = None;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                consecutive_recv_errs = consecutive_recv_errs.saturating_add(1);
+                                if is_fatal_udp_recv_error(&err)
+                                    || consecutive_recv_errs >= UDP_RECV_MAX_CONSECUTIVE_ERRS
+                                {
+                                    break;
+                                }
+                                let delay_idx = usize::from(consecutive_recv_errs - 1)
+                                    .min(UDP_RECV_ERR_BACKOFF_MS.len() - 1);
+                                let backoff = Duration::from_millis(UDP_RECV_ERR_BACKOFF_MS[delay_idx]);
+                                tokio::select! {
+                                    _ = &mut stop_rx => break,
+                                    _ = tokio::time::sleep(backoff) => {}
+                                }
                             }
                         }
                     }
                 }
+            }
+            // Drop stale socket reference on exit so `udp_stop_tx.is_closed()` self-heals cleanly.
+            let mut handles = rt.handles.lock().unwrap_or_else(|e| e.into_inner());
+            if handles
+                .udp_socket
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &sock_loop))
+            {
+                handles.udp_socket = None;
             }
         });
 
@@ -1247,7 +1341,7 @@ impl LanRuntime {
         let ips = if loopback_test_mode {
             vec!["127.0.0.1".into()]
         } else {
-            detect_lan_ipv4s_with_diag()
+            detect_lan_ipv4s_with_diag_async().await
         };
         let primary_ip = ips.first().cloned().unwrap_or_default();
 
@@ -1402,7 +1496,7 @@ impl LanRuntime {
                 .persist_peer_store(move |s| s.update_config(Some(clean), None, "tv"))
                 .await;
         }
-        let ips = detect_lan_ipv4s_with_diag();
+        let ips = detect_lan_ipv4s_with_diag_async().await;
         let ip = ips.first().cloned().unwrap_or_default();
         {
             let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
@@ -1542,6 +1636,7 @@ impl LanRuntime {
         };
 
         if should_pulse {
+            invalidate_lan_interface_cache();
             let udp_opt = {
                 let handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
                 if handles
@@ -2187,7 +2282,13 @@ impl LanRuntime {
             pair_id: pair_id.clone(),
             last_seen_at: now,
             online: true,
-            caps: vec!["sources".into(), "library".into(), "prefs".into(), "handoff".into()],
+            caps: vec![
+                "sources".into(),
+                "library".into(),
+                "prefs".into(),
+                "handoff".into(),
+                "cookies".into(),
+            ],
         };
 
         self.insert_session(ActiveLanSession {
@@ -2287,6 +2388,7 @@ impl LanRuntime {
         source_ids: Vec<String>,
         overwrite_conflicts: bool,
         activate_first_if_none: bool,
+        include_cookies: bool,
     ) -> Result<LanSourceTransferReport, String> {
         let session = self
             .get_session(session_id)
@@ -2309,10 +2411,23 @@ impl LanRuntime {
                 });
                 continue;
             };
+            let cookies = if include_cookies {
+                let export_sid = sid.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::source::clearance::export_source_cookies_for_lan(&export_sid)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+            } else {
+                None
+            };
             let req = V2SourcePushRequest {
                 raw,
                 overwrite_conflicts,
                 activate_if_none: activate_first_if_none && imported.is_empty(),
+                cookies,
             };
             match post_encrypted_rpc::<_, V2SourcePushResponse>(&session, "/v2/source/push", &req, 25)
                 .await
@@ -2340,6 +2455,50 @@ impl LanRuntime {
             imported,
             skipped,
             failed,
+        })
+    }
+
+    pub(crate) async fn push_source_cookies_internal(
+        &self,
+        session_id: &str,
+        source_id: &str,
+    ) -> Result<LanCookiePushReport, String> {
+        let sid = source_id.trim().to_string();
+        if sid.is_empty() || !crate::source::manifest::is_safe_id(&sid) {
+            return Err(crate::i18n_err::key("error.sourceNotFound"));
+        }
+        let session = self
+            .get_session(session_id)
+            .ok_or_else(|| crate::i18n_err::key("error.lanNotConnected"))?;
+
+        let store = Arc::clone(&self.source_store);
+        let export_sid = sid.clone();
+        let bundle = tokio::task::spawn_blocking(move || {
+            if store.get_package(&export_sid).is_none() {
+                return Err(crate::i18n_err::key("error.lanLocalSourceNotFound"));
+            }
+            crate::source::clearance::export_source_cookies_for_lan(&export_sid)
+        })
+        .await
+        .map_err(|e| crate::i18n_err::fmt1("error.sourceStoreIoFailed", e))??;
+
+        let Some(bundle) = bundle.filter(|b| !b.origins.is_empty()) else {
+            return Err(crate::i18n_err::key("error.lanNoCookiesToPush"));
+        };
+
+        let req = V2SourceCookiesPushRequest {
+            source_id: sid,
+            cookies: bundle,
+        };
+        let resp: V2SourceCookiesPushResponse =
+            post_encrypted_rpc(&session, "/v2/source/cookies/push", &req, 20).await?;
+        if !resp.ok {
+            return Err(crate::i18n_err::key("error.lanCookiePushFailed"));
+        }
+        Ok(LanCookiePushReport {
+            source_id: resp.source_id,
+            cookie_count: resp.cookie_count,
+            origin_count: resp.origin_count,
         })
     }
 
@@ -2697,6 +2856,7 @@ pub async fn lan_push_sources(
     source_ids: Vec<String>,
     overwrite_conflicts: Option<bool>,
     activate_first_if_none: Option<bool>,
+    include_cookies: Option<bool>,
 ) -> Result<LanSourceTransferReport, String> {
     let rt = global_runtime();
     rt.set_sink(LanEventSink::Tauri(app));
@@ -2705,8 +2865,20 @@ pub async fn lan_push_sources(
         source_ids,
         overwrite_conflicts.unwrap_or(false),
         activate_first_if_none.unwrap_or(true),
+        include_cookies.unwrap_or(false),
     )
     .await
+}
+
+#[tauri::command]
+pub async fn lan_push_source_cookies(
+    app: AppHandle,
+    session_id: String,
+    source_id: String,
+) -> Result<LanCookiePushReport, String> {
+    let rt = global_runtime();
+    rt.set_sink(LanEventSink::Tauri(app));
+    rt.push_source_cookies_internal(&session_id, &source_id).await
 }
 
 #[tauri::command]
@@ -2824,6 +2996,7 @@ mod tests {
                         hls: true,
                         mp4: false,
                         subtitles: false,
+                        qualities: false,
                     },
                     posts: false,
                     account: false,
@@ -2976,7 +3149,13 @@ mod tests {
 
         // 3. Encrypted push source A -> B (verifies QuickJS init + KV isolation + event emitted).
         let push_rep = rt_a
-            .push_sources_internal(&session_id, vec!["com.test.only-a".into(), "com.test.shared".into()], false, false)
+            .push_sources_internal(
+                &session_id,
+                vec!["com.test.only-a".into(), "com.test.shared".into()],
+                false,
+                false,
+                false,
+            )
             .await
             .unwrap();
         assert!(push_rep.ok);
@@ -3047,6 +3226,7 @@ mod tests {
         a_org.insert(
             "com.test.only-a".into(),
             LanSourceOrgEntry {
+                alias: Some("我的主源".into()),
                 group: Some("常用".into()),
                 note: Some("备注".into()),
                 pinned: Some(true),
@@ -3098,6 +3278,10 @@ mod tests {
             .unwrap();
         assert!(recv_lines.contains_key("com.test.only-a"));
         assert!(!recv_lines.contains_key("com.test.only-b"));
+        assert_eq!(
+            recv_sync["payload"]["sourceOrg"]["com.test.only-a"]["alias"].as_str(),
+            Some("我的主源")
+        );
 
         // 6. Encrypted handoff over active session.
         let ho_res = rt_a

@@ -1,16 +1,22 @@
 //! HarmonyOS 原生窗口桥接：经 `@ohos-rs/ability` 的 `WindowBridgePlugin`
 //! （`hghubx.window`）同步移动端屏幕方向、全屏沉浸式系统栏与系统栏/窗口深浅色主题，
-//! 并读取原生 `OpenHarmonyApp::config().color_mode`。
+//! 读取原生 `OpenHarmonyApp::config().color_mode`，并通过主线程同步事件回传 `deep-link`。
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::RwLock;
 
 use napi_derive_ohos::napi;
+use napi_ohos::{bindgen_prelude::Unknown, Error, Result as NapiResult};
 use openharmony_ability::{
-    impl_bridge_napi_type, AsyncBridge, BridgeCallOptions, BridgeContextRequirement, BridgePlugin,
-    ColorMode, OpenHarmonyApp,
+    impl_bridge_napi_type, AsyncBridge, BridgeCallOptions, BridgeContextRequirement,
+    BridgeMainThreadEvent, BridgePlugin, ColorMode, OpenHarmonyApp,
 };
 
 use crate::source::browser_fetch::{DriverEvalResult, DriverNavResult};
+
+const MAX_DEEP_LINK_BYTES: usize = 8192;
+
+static APP_HANDLE: RwLock<Option<tauri::AppHandle>> = RwLock::new(None);
 
 pub struct WindowBridgePlugin;
 
@@ -20,7 +26,30 @@ impl BridgePlugin for WindowBridgePlugin {
     const ID: &'static str = "hghubx.window";
     const REQUIRED_CONTEXTS: &'static [BridgeContextRequirement] =
         &[BridgeContextRequirement::Ability];
+
+    fn on_main_thread_event<'env>(
+        &self,
+        event: BridgeMainThreadEvent<'env>,
+    ) -> NapiResult<Unknown<'env>> {
+        if event.name() == "deep-link" {
+            let payload: DeepLinkEvent = event.decode()?;
+            handle_deep_link(payload);
+            return event.respond(WindowAckResponse { ok: true });
+        }
+        Err(Error::from_reason(format!(
+            "Unsupported hghubx.window event '{}'",
+            event.name()
+        )))
+    }
 }
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct DeepLinkEvent {
+    pub url: String,
+}
+
+impl_bridge_napi_type!(DeepLinkEvent, "hghubx.window.DeepLinkEvent");
 
 #[napi(object)]
 #[derive(Clone, Debug)]
@@ -48,33 +77,6 @@ impl_bridge_napi_type!(SystemBarThemeRequest, "hghubx.window.SystemBarThemeReque
 
 #[napi(object)]
 #[derive(Clone, Debug)]
-pub struct SourceBrowserOpenRequest {
-    pub title: String,
-    pub url: String,
-    pub allowed_origins: Vec<String>,
-    pub back_label: String,
-    pub reload_label: String,
-    pub close_label: String,
-}
-
-impl_bridge_napi_type!(
-    SourceBrowserOpenRequest,
-    "hghubx.window.SourceBrowserOpenRequest"
-);
-
-#[napi(object)]
-#[derive(Clone, Debug)]
-pub struct SourceBrowserCloseRequest {
-    pub close: bool,
-}
-
-impl_bridge_napi_type!(
-    SourceBrowserCloseRequest,
-    "hghubx.window.SourceBrowserCloseRequest"
-);
-
-#[napi(object)]
-#[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub struct WindowAckResponse {
     pub ok: bool,
@@ -90,6 +92,7 @@ pub struct BfNavigateRequest {
     pub allowed_origins: Vec<String>,
     pub cookies_json: String,
     pub title: String,
+    pub allow_any_https_nav: bool,
 }
 
 impl_bridge_napi_type!(BfNavigateRequest, "hghubx.window.BfNavigateRequest");
@@ -110,6 +113,10 @@ pub struct BfSetVisibleRequest {
     pub visible: bool,
     pub title: String,
     pub dark: bool,
+    pub manual_capture: bool,
+    pub save_label: String,
+    pub reload_label: String,
+    pub cancel_label: String,
 }
 
 impl_bridge_napi_type!(BfSetVisibleRequest, "hghubx.window.BfSetVisibleRequest");
@@ -141,6 +148,36 @@ impl_bridge_napi_type!(
     BrowserFetchClearRequest,
     "hghubx.window.BrowserFetchClearRequest"
 );
+
+fn handle_deep_link(payload: DeepLinkEvent) {
+    let trimmed = payload.url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_DEEP_LINK_BYTES
+        || !trimmed
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("hghubx://"))
+    {
+        return;
+    }
+    let app = APP_HANDLE.read().ok().and_then(|guard| guard.clone());
+    let Some(app) = app else {
+        return;
+    };
+    crate::deliver_deep_link(&app, trimmed);
+}
+
+/// 在 OpenHarmony Ability `module.init()` 返回前登记插件声明并绑定 `AppHandle`，
+/// 供 ArkTS `BridgeHost` 激活 `WindowBridgePlugin` 并将深链主线程事件回传前端。
+pub fn register(ohos_app: &OpenHarmonyApp, app_handle: tauri::AppHandle) {
+    if let Ok(mut guard) = APP_HANDLE.write() {
+        *guard = Some(app_handle);
+    }
+    if matches!(ohos_app.registered_plugin::<WindowBridgePlugin>(), Ok(None)) {
+        if let Err(e) = ohos_app.register_plugin(WindowBridgePlugin) {
+            eprintln!("[ohos] failed to register hghubx.window: {e}");
+        }
+    }
+}
 
 pub(crate) fn system_theme() -> Option<&'static str> {
     let ohos_app = tauri::ohos::APP
@@ -220,66 +257,6 @@ pub(crate) async fn set_system_bar_theme(dark: bool) {
         .await;
 }
 
-pub(crate) async fn open_source_browser(
-    title: String,
-    url: String,
-    allowed_origins: Vec<String>,
-    back_label: String,
-    reload_label: String,
-    close_label: String,
-) -> bool {
-    let ohos_app = {
-        let Ok(guard) = tauri::ohos::APP.lock() else {
-            return false;
-        };
-        guard.clone()
-    };
-    let Some(ohos_app) = ohos_app else {
-        return false;
-    };
-    let Ok(bridge) = ohos_app.bridge() else {
-        return false;
-    };
-    bridge
-        .call_async::<WindowBridgePlugin, SourceBrowserOpenRequest, WindowAckResponse>(
-            "open-source-browser",
-            SourceBrowserOpenRequest {
-                title,
-                url,
-                allowed_origins,
-                back_label,
-                reload_label,
-                close_label,
-            },
-            BridgeCallOptions::default(),
-        )
-        .await
-        .map(|ack| ack.ok)
-        .unwrap_or(false)
-}
-
-pub(crate) async fn close_source_browser() {
-    let ohos_app = {
-        let Ok(guard) = tauri::ohos::APP.lock() else {
-            return;
-        };
-        guard.clone()
-    };
-    let Some(ohos_app) = ohos_app else {
-        return;
-    };
-    let Ok(bridge) = ohos_app.bridge() else {
-        return;
-    };
-    let _ = bridge
-        .call_async::<WindowBridgePlugin, SourceBrowserCloseRequest, WindowAckResponse>(
-            "close-source-browser",
-            SourceBrowserCloseRequest { close: true },
-            BridgeCallOptions::default(),
-        )
-        .await;
-}
-
 fn ohos_app() -> Result<OpenHarmonyApp, String> {
     tauri::ohos::APP
         .lock()
@@ -302,6 +279,7 @@ pub(crate) async fn bf_navigate(
     allowed_origins: &[String],
     cookies: &BTreeMap<String, String>,
     title: &str,
+    allow_any_https_nav: bool,
 ) -> Result<DriverNavResult, String> {
     let app = ohos_app()?;
     let bridge = app
@@ -317,6 +295,7 @@ pub(crate) async fn bf_navigate(
                 allowed_origins: allowed_origins.to_vec(),
                 cookies_json,
                 title: title.to_string(),
+                allow_any_https_nav,
             },
             BridgeCallOptions::default().with_timeout_ms(15_000),
         )
@@ -346,11 +325,16 @@ pub(crate) async fn bf_eval_js(source_id: &str, script: &str) -> Result<DriverEv
         .map_err(|_| crate::i18n_err::key("error.sourceBrowserFetchFailed"))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn bf_set_visible(
     source_id: &str,
     visible: bool,
     title: &str,
     dark: bool,
+    manual_capture: bool,
+    save_label: &str,
+    reload_label: &str,
+    cancel_label: &str,
 ) -> Result<(), String> {
     let app = ohos_app()?;
     let bridge = app
@@ -364,6 +348,10 @@ pub(crate) async fn bf_set_visible(
                 visible,
                 title: title.to_string(),
                 dark,
+                manual_capture,
+                save_label: save_label.to_string(),
+                reload_label: reload_label.to_string(),
+                cancel_label: cancel_label.to_string(),
             },
             BridgeCallOptions::default().with_timeout_ms(15_000),
         )

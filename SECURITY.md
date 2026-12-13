@@ -8,7 +8,7 @@ HGhubX 仅针对以下最新正式发布渠道提供安全修复：
 | --- | --- | --- |
 | 标准版（Windows/macOS/Linux/Android/iOS/HarmonyOS） | `v*`（最新正式版） | 支持 |
 | Android TV 独立版 | `tv-v*`（最新正式版） | 支持 |
-| 历史旧版本与 `test-pre` 测试预览版 | 其余标签 | 不单独回溯维护，请升级至最新正式版 |
+| 历史旧版本与测试构建产物 | 其余标签 / Actions 产物 | 不单独回溯维护，请升级至最新正式版 |
 
 ## 私下报告漏洞
 
@@ -31,10 +31,10 @@ HGhubX 仅针对以下最新正式发布渠道提供安全修复：
 
 1. **QuickJS 视频源插件沙箱与导入链路**
    - 沙箱逃逸、越权访问宿主原语、绕过资源配额（内存/栈/超时/响应体积/KV 配额）或绕过 `manifest.network` 请求白名单；
-   - Ed25519 自签验签绕过、分享口令/订阅清单解析异常，以及 TV 局域网推源与配对同步的鉴权或 RFC1918 私网限制绕过。
+   - Ed25519 自签验签绕过、分享口令/订阅清单解析异常，以及跨平台局域网互联 v2 与旧版 TV 推源/配对同步的鉴权或局域网子网限制（`ACTIVE_LAN_SUBNETS`：RFC1918、`192.0.0.0/24` 及本机直连局域网物理子网）绕过。
    - 相关契约见 [源包与宿主接口 v1](docs/source-plugins/host.md) 与 [视频源插件](docs/subsystems/source-plugins.md)。
 2. **本地媒体桥接与 WebView 隔离**
-   - `hg://` 自定义协议、iOS AVFoundation capability loopback、Linux GStreamer `127.0.0.1:17650` loopback 的 `Origin`/`Host`/路由白名单（`/img`、`/hls`、`/seg`）绕过或开放代理风险；
+   - `hg://` 自定义协议、iOS AVFoundation 与 HarmonyOS 原生直连媒体共用的 `media_http_origin()` capability loopback、Linux GStreamer `127.0.0.1:17650` loopback 的 `Origin`/`Host`/路由白名单（`/img`、`/hls`、`/seg`）绕过或开放代理风险；
    - CSP、导航守卫或 Tauri capability 权限边界绕过。
    - 相关契约见 [平台壳](docs/subsystems/platform-shells.md) 与 [代码标准](docs/code-standards.md)。
 3. **网络策略、代理与 DNS 固定**
@@ -57,7 +57,7 @@ HGhubX 仅针对以下最新正式发布渠道提供安全修复：
 
 - 第三方视频源插件自身的业务脚本缺陷、上游站点可用性或第三方内容问题（HGhubX 为纯壳客户端，不内置任何在线视频源）；
 - 用户显式开启 `--no-strict` 启动参数或在设置中手动关闭严格安全模式后的预期放宽行为；
-- 未签名构建产物（`test-pre` 测试预览包、iOS 未签名 `.ipa`、HarmonyOS 未签名 `.hap`）在系统安装时的常规签名提示；
+- 未签名构建产物（iOS 未签名 `.ipa`、HarmonyOS 未签名 `.hap`）在系统安装时的常规签名提示；
 - 来自非官方渠道的第三方修改版或二次打包产物。
 
 ## 发布产物校验

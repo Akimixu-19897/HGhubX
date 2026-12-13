@@ -4,6 +4,7 @@ import { Loader } from "../../shared/ui/ios/effects";
 import type { Episode, Post, VideoCard } from "../../shared/api/types";
 import { usePreferences, useSourceState, type PageInput, type Toast } from "../../shared/model/store";
 import { openLinePicker } from "../../shared/model/quickOverlays";
+import { isDesktopPortraitDockSupported, togglePortraitDock, usePortraitDock } from "../../shared/model/portraitDock";
 import { isPlaybackButtonAlwaysVisible, type PlaybackButton } from "../../shared/model/playbackControls";
 import { Sheet } from "../../shared/ui/ui";
 import { registerOverlayBack } from "../../shared/lib/back";
@@ -19,11 +20,19 @@ import { ScrubTimePill, type ScrubPreviewStore } from "./scrubPreviewStore";
 import type { MobileGestureCue } from "./mobileHold";
 import MobileGestureFeedback from "./MobileGestureFeedback";
 import {
-  IBack, IBoltF, IClose, ICompress, IList, ILockF, IMore, INext, IPauseF, IPlayF, ISearch, IVol, IVolMute,
+  IBack, IBoltF, IClose, ICompress, IGlobe, IList, ILockF, IMore, INext, IPauseF, IPlayF, ISearch, IVol, IVolMute,
 } from "../../shared/ui/icons";
 import { tr } from "../../shared/i18n";
+import { triggerHaptic } from "../../shared/lib/haptics";
 import { hasPlaybackCapability, isDemoOfflineSource } from "../../shared/lib/demoSource";
 import type { LanHandoffPayload } from "../../shared/lan/types";
+import type { QualitySourceMode, ResolvedQualityOption, ResolvedQualityPlan } from "../playback/qualityPolicy";
+import {
+  MobilePlayerPopover,
+  QuickLineMenuContent,
+  QuickQualityMenuContent,
+  useQuickLines,
+} from "../playback/LandscapeGestureHud";
 
 const LanHandoffModal = lazy(() => import("../settings/LanHandoffModal"));
 const VideoDetailsPanel = lazy(() => import("./VideoDetailsPanel"));
@@ -70,6 +79,15 @@ type Props = {
   setPreferHevc: (v: boolean) => void;
   hasHevc?: boolean;
   hasQuality?: boolean;
+  qualityPlan?: ResolvedQualityPlan;
+  qualityOptions?: readonly ResolvedQualityOption[];
+  activeQuality?: ResolvedQualityOption | null;
+  qualityMode?: QualitySourceMode;
+  qualityPillLabel?: string;
+  onSelectQuality?: (option: ResolvedQualityOption) => void;
+  onLineSwitched?: () => void;
+  quickMenu?: "quality" | "line" | "desktop" | null;
+  setQuickMenu?: Dispatch<SetStateAction<"quality" | "line" | "desktop" | null>>;
   onScrubbingChange?: (scrubbing: boolean) => void;
   portraitFit: "contain" | "cover";
   setPortraitFit: Dispatch<SetStateAction<"contain" | "cover">>;
@@ -123,7 +141,10 @@ export function FeedPlayerShellChrome({
   videoRef, barRef, playbackClock,
   isDesktop, active, fs, idle, rotated, vpLandscape, theater, setTheater, fullscreen, controlsLocked,
   paused, duration, rate, setRate, effRate, gestureCue, lockedRate, onUnlockSpeed,
-  muted, setMuted, volume, setVolume, swipeEp, setSwipeEp, preferHevc, setPreferHevc, hasHevc = false, hasQuality = true, onScrubbingChange, portraitFit, setPortraitFit,
+  muted, setMuted, volume, setVolume, swipeEp, setSwipeEp, preferHevc, setPreferHevc, hasHevc = false, hasQuality = true,
+  qualityPlan, qualityOptions: rawQualityOptions, activeQuality: rawActiveQuality = null, qualityMode: rawQualityMode, qualityPillLabel: rawQualityPillLabel,
+  onSelectQuality, onLineSwitched, quickMenu = null, setQuickMenu,
+  onScrubbingChange, portraitFit, setPortraitFit,
   playKey, curId, curEp, kind, meta, liked = false, collected = false, likePending = false, collectPending = false, onLike, onFav, likeCount, collectCount, episodes, related,
   follows, followPending, post, articleHtml, panel, setPanel, onSeatedDetailChange,
   scrubbing: isScrubbing, scrubPreview, scrub = null, barPct = null, onBarDown, onBarMove, onBarUp,
@@ -132,6 +153,34 @@ export function FeedPlayerShellChrome({
 }: Omit<Props, "clean">) {
   const { capabilities, lineEpoch, activeSource } = useSourceState();
   const { hiddenPlaybackButtons } = usePreferences();
+  const portraitDock = usePortraitDock();
+  const portraitDockSupported = isDesktop && isDesktopPortraitDockSupported();
+  const qualityOptions = rawQualityOptions ?? qualityPlan?.options;
+  const activeQuality = rawActiveQuality ?? qualityPlan?.active ?? null;
+  const qualityMode = rawQualityMode ?? qualityPlan?.mode;
+  const qualityPillLabel = rawQualityPillLabel ?? qualityPlan?.pillLabel;
+  const sourceRev = activeSource ? `${activeSource.id}@${activeSource.version}@${activeSource.installedAt}` : "";
+  const quickLines = useQuickLines({
+    enabled: active && (isDesktop || fs),
+    capabilitiesLines: capabilities.lines,
+    sourceRev,
+    lineEpoch,
+    onSwitched: onLineSwitched,
+    toast,
+  });
+  const hasDynamicQualities = Boolean(qualityOptions && qualityOptions.length >= 2 && onSelectQuality);
+  const closeQuickMenu = useCallback(() => setQuickMenu?.(null), [setQuickMenu]);
+  useEffect(() => {
+    if (
+      !active
+      || controlsLocked
+      || !!panel
+      || (quickMenu === "line" && (!fs || !quickLines.canShow))
+      || (quickMenu === "quality" && !hasDynamicQualities)
+    ) {
+      setQuickMenu?.((cur) => (cur === "quality" || cur === "line" ? null : cur));
+    }
+  }, [active, controlsLocked, panel, fs, quickMenu, quickLines.canShow, hasDynamicQualities, setQuickMenu]);
   const [handoffPayload, setHandoffPayload] = useState<LanHandoffPayload | null>(null);
   const canHandoff = Boolean(activeSource?.id && !isDemoOfflineSource(activeSource) && curId > 0);
   const openHandoff = useCallback(() => {
@@ -252,6 +301,9 @@ export function FeedPlayerShellChrome({
           paused={paused} duration={duration} rate={rate}
           clock={playbackClock}
           muted={muted} volume={volume} theater={theater} fullscreen={fullscreen}
+          portraitDockVisible={portraitDockSupported && (portraitDock.isPortrait || portraitDock.active)}
+          portraitDocked={portraitDockSupported && portraitDock.active}
+          portraitDockBusy={portraitDock.busy}
           visible={active && !idle}
           seekEnabled={active && !controlsLocked}
           seekKey={playKey}
@@ -260,8 +312,15 @@ export function FeedPlayerShellChrome({
           nextTitle={desktopNext.title}
           swipeEp={swipeEp}
           preferHevc={preferHevc}
+          qualityOptions={qualityOptions}
+          activeQuality={activeQuality}
+          qualityMode={qualityMode}
+          qualityPillLabel={qualityPillLabel}
+          onSelectQuality={onSelectQuality}
+          quickLines={quickLines}
+          onMenuOpenChange={setQuickMenu ? (open) => setQuickMenu((cur) => (open ? "desktop" : cur === "desktop" ? null : cur)) : undefined}
           onToggleSwipe={() => { const next = !swipeEp; setSwipeEp(next); toast(next ? tr("feed.verticalSwipeForEpisodesOn") : tr("feed.verticalSwipeForEpisodesOff"), "info", "playback-hint"); }}
-          onToggleQuality={hasHevc ? () => {
+          onToggleQuality={!qualityOptions?.length && hasHevc ? () => {
             const next = !preferHevc;
             setPreferHevc(next);
             toast(next ? tr("feed.switchedToHdHevc") : tr("feed.switchedBackToStandardQuality"), "ok", "playback-hint");
@@ -283,6 +342,7 @@ export function FeedPlayerShellChrome({
           onVolume={(v) => setVolume(v)}
           onLock={lockControls}
           onTheater={() => setTheater((v) => !v)}
+          onPortraitDock={portraitDockSupported ? () => { void togglePortraitDock(); } : undefined}
           onFullscreen={toggleFull}
           onNext={onNext}
         />
@@ -340,37 +400,39 @@ export function FeedPlayerShellChrome({
         <div
           className={`absolute inset-x-0 z-30 ${scrubbing ? "" : "mobile-idle-chrome"}`}
           style={{
-            bottom: idle ? fsBottomBase : `calc(${fsBottomBase} + 50px)`,
+            bottom: fsBottomBase,
             paddingLeft: fsSafeLeft,
             paddingRight: fsSafeRight,
             height: 36,
-            transition: "bottom .2s cubic-bezier(.2,0,0,1), opacity .25s ease",
+            transform: idle ? "translate3d(0, 0, 0)" : "translate3d(0, -50px, 0)",
+            transition: "transform .2s cubic-bezier(.2,0,0,1), opacity .25s ease",
           }}>
           <div ref={barRef} data-seek-bar data-scrubbing={scrubbing || undefined} className="relative h-full" style={{ touchAction: "none" }}
             onPointerDown={onBarDown} onPointerMove={onBarMove} onPointerUp={(e) => onBarUp(e, false)} onPointerCancel={(e) => onBarUp(e, true)} onLostPointerCapture={(e) => onBarUp(e, true)}>
-            <div className="absolute inset-x-0 top-1/2 -translate-y-1/2 rounded-full overflow-hidden"
+            <div className="absolute inset-x-0 top-1/2 rounded-full overflow-hidden"
               style={{
-                height: scrubbing ? 7 : 3,
+                height: 7,
+                transform: scrubbing ? "translate3d(0, -50%, 0) scaleY(1)" : "translate3d(0, -50%, 0) scaleY(0.43)",
                 background: scrubbing ? "rgba(255,255,255,.32)" : "rgba(255,255,255,.26)",
                 boxShadow: scrubbing ? "0 2px 12px rgba(0,0,0,.5)" : "none",
-                transition: "height .16s cubic-bezier(.2,0,0,1), background-color .16s ease, box-shadow .16s ease",
+                transition: "transform .16s cubic-bezier(.2,0,0,1), background-color .16s ease",
               }}>
-              <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} className="h-full rounded-full"
+              <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} active={active && fs && (!idle || scrubbing)} className="h-full rounded-full"
                 style={{
                   background: "var(--dyn-video-accent, #fff)",
                   boxShadow: scrubbing ? "0 0 12px var(--dyn-video-accent-glow, rgba(255,255,255,.55))" : "none",
-                  transition: scrubbing ? "none" : "transform .25s linear, background-color .16s ease",
+                  transition: scrubbing ? "none" : "background-color .16s ease",
                 }} />
             </div>
-            <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} position
+            <PlaybackProgress clock={playbackClock} duration={duration} preview={legacyPct} previewStore={scrubPreview} active={active && fs && (!idle || scrubbing)} position
               className="absolute top-1/2 rounded-full pointer-events-none"
               style={{
-                width: scrubbing ? 15 : 9,
-                height: scrubbing ? 15 : 9,
+                width: 15,
+                height: 15,
                 background: "var(--dyn-video-accent, #fff)",
-                transform: "translate(-50%, -50%)",
+                transform: scrubbing ? "translate(-50%, -50%) scale(1)" : "translate(-50%, -50%) scale(0.6)",
                 boxShadow: scrubbing ? "0 0 0 4px var(--dyn-video-accent-ring, rgba(255,255,255,.26)), 0 2px 8px rgba(0,0,0,.6)" : "0 0 8px rgba(0,0,0,.55)",
-                transition: "width .14s ease, height .14s ease, box-shadow .14s ease, background-color .16s ease",
+                transition: "transform .14s ease, background-color .16s ease",
               }} />
             {scrubbing && <ScrubTimePill previewStore={scrubPreview} fallbackPct={legacyPct} duration={duration} />}
           </div>
@@ -399,7 +461,7 @@ export function FeedPlayerShellChrome({
                 <INext size={16} />
               </Button>
             )}
-            <PlaybackTime clock={playbackClock} duration={duration} padMinutes className="mobile-fs-time flex-1 min-w-0 truncate text-[12px] font-semibold hg-ink-2 tabular-nums" />
+            <PlaybackTime clock={playbackClock} duration={duration} padMinutes active={active && fs && !idle} className="mobile-fs-time flex-1 min-w-0 truncate text-[12px] font-semibold hg-ink-2 tabular-nums" />
             <div className="ml-auto flex items-center gap-2 shrink-0">
               {kind === "video" && capabilities.detail.episodes && episodes.length > 1 && !isHidden("episodePicker") && (
                 landscapeStage ? (
@@ -413,6 +475,26 @@ export function FeedPlayerShellChrome({
                     <IList size={17} />
                   </Button>
                 )
+              )}
+              {landscapeStage && quickLines.canShow && !playbackDisabled && (
+                <Button
+                  type="button"
+                  aria-label={tr("common.switchLine")}
+                  aria-haspopup="menu"
+                  aria-expanded={quickMenu === "line"}
+                  onClick={() => {
+                    triggerHaptic("tap");
+                    setQuickMenu?.((cur) => {
+                      const next = cur === "line" ? null : "line";
+                      if (next === "line") quickLines.loadOnOpen();
+                      return next;
+                    });
+                  }}
+                  className={`mobile-fs-pill mobile-fs-line-pill shrink-0 flex items-center gap-1 px-3 h-9 rounded-full text-[12.5px] font-semibold pressable ${quickMenu === "line" ? "bg-white text-[#191919]" : "hg-chip hg-ink-2"}`}
+                >
+                  <IGlobe size={14} strokeWidth={1.8} />
+                  <span>{tr("network.line")}</span>
+                </Button>
               )}
               {!isHidden("rate") && <Button
                 aria-label={tr("feed.switchSpeedCurrentX", effRate)}
@@ -513,6 +595,7 @@ export function FeedPlayerShellChrome({
 
           {duoSeatedActive && (
             <DuoSeatedDeck
+              active={duoSeatedActive}
               topStageHeight={duo.topStageHeight} hingeGap={duo.hingeGap}
               videoRef={videoRef} barRef={barRef} playbackClock={playbackClock}
               paused={paused} duration={duration} effRate={effRate}
@@ -538,6 +621,7 @@ export function FeedPlayerShellChrome({
             <PlaybackSettingsPanel
               rate={effRate} onRate={(value) => { onUnlockSpeed(); setRate(value); videoRef.current?.rate(value); }}
               preferHevc={preferHevc} onPreferHevc={setPreferHevc}
+              qualityOptions={qualityOptions} activeQualityId={activeQuality?.id ?? null} onSelectQuality={onSelectQuality}
               portraitFit={portraitFit} onPortraitFit={setPortraitFit}
               showPortraitFit={!fs && !vpLandscape && !duoSeatedActive}
               hasMedia={hasMedia}
@@ -627,6 +711,36 @@ export function FeedPlayerShellChrome({
         </>
       )}
 
+      {!isDesktop && active && !controlsLocked && qualityOptions && qualityOptions.length >= 2 && onSelectQuality && (
+        <MobilePlayerPopover
+          open={quickMenu === "quality"}
+          anchor="top-right"
+          rotated={rotated}
+          onClose={closeQuickMenu}
+        >
+          <QuickQualityMenuContent
+            options={qualityOptions}
+            activeId={activeQuality?.id ?? null}
+            onPick={onSelectQuality}
+            onClose={closeQuickMenu}
+          />
+        </MobilePlayerPopover>
+      )}
+      {!isDesktop && active && fs && !controlsLocked && quickLines.canShow && (
+        <MobilePlayerPopover
+          open={quickMenu === "line"}
+          anchor="bottom-right"
+          rotated={rotated}
+          onClose={closeQuickMenu}
+        >
+          <QuickLineMenuContent
+            lines={quickLines}
+            onClose={closeQuickMenu}
+            onOpenFullPicker={capabilities.lines ? openLinePicker : undefined}
+          />
+        </MobilePlayerPopover>
+      )}
+
       {handoffPayload && !isDemoOfflineSource(activeSource) && (
         <Suspense fallback={null}>
           <LanHandoffModal
@@ -642,7 +756,10 @@ export function FeedPlayerShellChrome({
 
 export function FeedMobileTopTools({
   isDesktop, controlsLocked, active, fs, idle, rotated, vpLandscape = false, clean, inline = false,
-  currentQuality, onToggleQuality, muted = false, onToggleMuted, onLock, onOpenMore,
+  currentQuality, onToggleQuality, qualityPlan, qualityOptions: rawQualityOptions, activeQuality: rawActiveQuality = null,
+  qualityMode: rawQualityMode, qualityPillLabel: rawQualityPillLabel,
+  onSelectQuality, qualityMenuOpen = false, onOpenQualityMenu,
+  muted = false, onToggleMuted, onLock, onOpenMore,
   playbackDisabled = false, searchLabel, onSearch,
 }: {
   isDesktop: boolean;
@@ -656,6 +773,14 @@ export function FeedMobileTopTools({
   inline?: boolean;
   currentQuality: "HD" | "SD" | null;
   onToggleQuality?: () => void;
+  qualityPlan?: ResolvedQualityPlan;
+  qualityOptions?: readonly ResolvedQualityOption[];
+  activeQuality?: ResolvedQualityOption | null;
+  qualityMode?: QualitySourceMode;
+  qualityPillLabel?: string;
+  onSelectQuality?: (option: ResolvedQualityOption) => void;
+  qualityMenuOpen?: boolean;
+  onOpenQualityMenu?: () => void;
   muted?: boolean;
   onToggleMuted?: () => void;
   onLock?: () => void;
@@ -666,11 +791,24 @@ export function FeedMobileTopTools({
 }) {
   const { hiddenPlaybackButtons } = usePreferences();
   if (isDesktop || controlsLocked || !active || (fs && idle) || (!fs && clean)) return null;
+  const qualityOptions = rawQualityOptions ?? qualityPlan?.options;
+  const activeQuality = rawActiveQuality ?? qualityPlan?.active ?? null;
+  const qualityMode = rawQualityMode ?? qualityPlan?.mode;
+  const qualityPillLabel = rawQualityPillLabel ?? qualityPlan?.pillLabel;
   const isHidden = (button: PlaybackButton) => !isPlaybackButtonAlwaysVisible(button)
     && hiddenPlaybackButtons.includes(button);
   const showFsMute = fs && !!onToggleMuted && !isHidden("mute");
   const showFsLock = fs && !!onLock && !isHidden("lockControls");
   const showFsMore = fs && !!onOpenMore;
+  const hasDynamicQualities = Boolean(qualityOptions && qualityOptions.length >= 2 && onSelectQuality);
+  const isLegacyTwoQuality = hasDynamicQualities && qualityMode === "legacy" && qualityOptions!.length === 2;
+  const qualityText = qualityPillLabel || activeQuality?.label || currentQuality;
+  const qualityAriaName = activeQuality?.label
+    || (currentQuality === "HD" ? tr("feed.hd") : currentQuality === "SD" ? tr("feed.sd") : qualityText || "");
+  const isAccentQuality = Boolean(
+    qualityMenuOpen
+    || (hasDynamicQualities ? (activeQuality && !activeQuality.isAuto) : currentQuality === "HD"),
+  );
   return (
     <div className={`${inline ? "feed-mobile-top-tools is-inline shrink-0 pointer-events-auto" : "mobile-idle-chrome feed-mobile-top-tools absolute z-40"} flex items-center ${fs ? "gap-1.5" : "gap-2"}`}
       data-rotated={rotated || undefined}
@@ -689,16 +827,43 @@ export function FeedMobileTopTools({
       {onSearch && !fs && <Button type="button" aria-label={searchLabel ?? tr("common.search")} onClick={onSearch} className="feed-context-search pressable">
         <ISearch size={14} /><span>{searchLabel ?? tr("common.search")}</span>
       </Button>}
-      {currentQuality && (onToggleQuality ? (
+      {qualityText && (hasDynamicQualities ? (
+        isLegacyTwoQuality ? (
+          <Button type="button"
+            className={`feed-current-quality pressable${currentQuality === "HD" ? " is-hd" : ""}`}
+            aria-pressed={currentQuality === "HD"}
+            aria-label={tr("feed.switchQualityCurrent", qualityAriaName)}
+            onClick={() => {
+              const next = qualityOptions!.find((opt) => opt.id !== activeQuality?.id) ?? qualityOptions![0];
+              if (!next) return;
+              triggerHaptic("tap");
+              onSelectQuality!(next);
+            }}>
+            <span className="truncate">{qualityText}</span>
+          </Button>
+        ) : (
+          <Button type="button"
+            className={`feed-current-quality pressable${isAccentQuality ? " is-hd" : ""}${qualityMenuOpen ? " is-open" : ""}`}
+            aria-haspopup="menu"
+            aria-expanded={qualityMenuOpen}
+            aria-label={tr("feed.switchQualityCurrent", qualityAriaName)}
+            onClick={() => {
+              triggerHaptic("tap");
+              onOpenQualityMenu?.();
+            }}>
+            <span className="truncate">{qualityText}</span>
+          </Button>
+        )
+      ) : onToggleQuality ? (
         <Button type="button"
           className={`feed-current-quality pressable${currentQuality === "HD" ? " is-hd" : ""}`}
           aria-pressed={currentQuality === "HD"}
-          aria-label={tr("feed.switchQualityCurrent", currentQuality === "HD" ? tr("feed.hd") : tr("feed.sd"))}
+          aria-label={tr("feed.switchQualityCurrent", qualityAriaName)}
           onClick={onToggleQuality}>
-          {currentQuality}
+          <span className="truncate">{qualityText}</span>
         </Button>
       ) : (
-        <span className="feed-current-quality is-static" aria-label={tr("feed.currentQuality", currentQuality === "HD" ? tr("feed.hd") : tr("feed.sd"))}>{currentQuality}</span>
+        <span className="feed-current-quality is-static" aria-label={tr("feed.currentQuality", qualityAriaName)}><span className="truncate">{qualityText}</span></span>
       ))}
       {showFsMute && (
         <Button type="button" disabled={playbackDisabled}

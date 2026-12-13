@@ -1,6 +1,6 @@
 [package]
 name = "hghubx"
-version = "3.6.4"
+version = "3.8.2"
 description = "HGhubX client"
 authors = ["HGhubX"]
 license = "PolyForm-Noncommercial-1.0.0"
@@ -28,18 +28,24 @@ tauri-plugin-clipboard-manager = "=2.5.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dom_query = { version = "=0.28.0", default-features = false }
+regex = "1"
 time = { version = "0.3", features = ["formatting"] }
 # 注意：system-proxy 必须显式列出。关掉 default-features 会连带丢掉它，
 # 客户端就不看 Windows/macOS 固定系统代理而直连，
 # 症状正是「浏览器能开目标站点、HGhubX 打不开」。见 src/net/mod.rs 顶部说明。
-reqwest = { version = "0.12", default-features = false, features = [
-  "rustls-tls",
+# 选用 rustls-no-provider + 预配置 rustls(ring) + webpki-roots：
+# 与 Tauri 2 / tauri-plugin-updater 共用单一 reqwest 0.13 依赖图，复用已有 ring（不拉 aws-lc-rs），
+# 并确保 Android / HarmonyOS 等无系统校验器桥接平台可直接完成 HTTPS 证书校验。
+reqwest = { version = "0.13", default-features = false, features = [
+  "rustls-no-provider",
   "http2",
   "system-proxy",
   "socks",
   "gzip",
   "json",
 ] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync", "io-util"] }
 aes = "0.8"
 base64 = "0.22"
@@ -57,10 +63,12 @@ hyper-util = { version = "0.1.21", features = ["client-proxy", "client-proxy-sys
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Tauri already uses this WebKitGTK version/features; reuse it to configure only
-# the app WebView's local-media transport (see linux_webview.rs).
+# Tauri already uses this WebKitGTK/GTK/zbus stack on Linux; reuse them directly
+# without pulling extra crates (see linux_webview.rs and linux_activation.rs).
 [target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
 webkit2gtk = { version = "2.0.2", features = ["v2_40"] }
+gtk = "0.18"
+zbus = "5.9"
 
 [dev-dependencies]
 getrandom = "=0.3.4"
@@ -101,7 +109,8 @@ objc2-web-kit = { version = "0.3", default-features = false, features = [
 ] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))'.dependencies]
-# 桌面端系统协议（hghubx://）注册、macOS OpenURL 回调与单实例转发（移动端仍由各自 Manifest/Info.plist 承接）。
+# 桌面端系统协议（hghubx://）注册、macOS OpenURL 回调、单实例转发与多 WebView 内嵌采集（移动端仍由各自 Manifest/Info.plist 承接）。
+tauri = { version = "2", features = ["unstable"] }
 tauri-plugin-deep-link = "=2.6.3"
 tauri-plugin-single-instance = { version = "=2.5.5", features = ["deep-link"] }
 
@@ -118,9 +127,15 @@ windows-sys = { version = "0.61", features = [
   "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinSock",
 ] }
-# WebView2 零 IPC 脚本求值（两者已在 Cargo.lock 中由 wry 引入）。
+# WebView2 零 IPC 脚本求值与主窗边界同步子类（均已在 Cargo.lock 中由 wry 引入）。
 webview2-com = "0.39"
 windows-core = "0.62"
+windows = { version = "0.62", default-features = false, features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
 
 # rquickjs-sys 只预置了桌面平台绑定；Android / iOS / OHOS 交叉编译需启用 bindgen 生成对应 ABI 绑定。
 [target.'cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))'.dependencies]
@@ -133,8 +148,8 @@ lto = true
 opt-level = "z"
 strip = true
 
-# Keep global opt-level = "z" for small installers, while compiling CPU-bound script,
-# HTML/JSON parsing, compression, and AES cover decryption crates at opt-level = 3.
+# Keep global opt-level = "z" for small installers, while compiling pure CPU-bound script,
+# HTML/JSON parsing, compression, and crypto crates at opt-level = 3.
 [profile.release.package.rquickjs-sys]
 opt-level = 3
 
@@ -154,4 +169,7 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.ring]
 opt-level = 3

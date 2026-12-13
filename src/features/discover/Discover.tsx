@@ -1,23 +1,24 @@
 import { Button, Surface } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
 import { memo, useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
-import { api, fmt, isMobile } from "../../shared/api/api";
+import { api, catalogSortDefaultKey, fmt, isMobile } from "../../shared/api/api";
 import type { Post, TagGroup, TopicCard, TopicDetail, VideoCard } from "../../shared/api/types";
 import { ACTION_TOAST_SLOT, useNavigationActions, useSourceState, useToast } from "../../shared/model/store";
 import { MAX_BLOCKED_TAGS, MAX_PINNED_TAGS, MAX_TAG_LENGTH, useContentPreferences } from "../../shared/model/contentPreferences";
 import { AUTO_LOAD_EMPTY_PAGE_LIMIT, useAutoLoadMore } from "../../shared/lib/useAutoLoadMore";
-import { Masonry, MediaCard } from "../../shared/ui/cards";
+import { Masonry, MediaCard, VirtualMediaGrid } from "../../shared/ui/cards";
 import { FilteredContent } from "../../shared/ui/FilteredContent";
 import { InplaceSearch, useInplaceSearchShortcut } from "../search/InplaceSearch";
 import { Empty, Img, PosterGridSkeleton } from "../../shared/ui/ui";
+import { ErrorRecoveryActions } from "../../shared/ui/ErrorRecoveryActions";
 import { HorizontalShelf } from "../../shared/ui/HorizontalShelf";
 import { LocalSearchInput } from "../../shared/ui/LocalSearchInput";
 import { IBack, IFireF, ILayers, IPin, IPinF, IRefresh, ISearch, ITag } from "../../shared/ui/icons";
 import { tr, useLocale } from "../../shared/i18n";
-import { VideoSortMenu } from "../../shared/ui/VideoSortMenu";
+import { VideoSortMenu, type ServerSortOption } from "../../shared/ui/VideoSortMenu";
 import { ScrollEdgeButtons } from "../../shared/ui/ScrollEdgeButtons";
 import { TagStatusMenu, type WorkStatus } from "./TagStatusMenu";
-import { sortVideosByMetric, type VideoSortDirection, type VideoSortMetric } from "../../shared/model/videoSort";
+import { resolveCatalogSortTab, sortVideosByMetric, type VideoSortDirection, type VideoSortMetric } from "../../shared/model/videoSort";
 import { loadTagDirectory, peekTagDirectory } from "./useNonEmptyTags";
 import { triggerHaptic } from "../../shared/lib/haptics";
 
@@ -28,11 +29,23 @@ const TAG_METRIC_MAX_PAGES = 30;
 
 const DISCOVERY_STORAGE_PREFIX = "hghubx_discovery_cache_v1:";
 const DISCOVERY_MEMORY_LIMIT = 16;
-const discoveryMemoryCache = new Map<string, unknown>();
+const DISCOVERY_FRESH_MS = 60_000;
+type DiscoveryCacheEntry<T = unknown> = { data: T; loadedAt: number };
+let discoveryCacheGen = 0;
+const discoveryMemoryCache = new Map<string, DiscoveryCacheEntry>();
+const discoveryInflight = new Map<string, Promise<unknown>>();
 
-function rememberDiscoveryCache(cacheKey: string, data: unknown): void {
+if (typeof window !== "undefined") {
+  window.addEventListener("hg:proxy-changed", () => {
+    discoveryCacheGen += 1;
+    discoveryMemoryCache.clear();
+    discoveryInflight.clear();
+  });
+}
+
+function rememberDiscoveryCache(cacheKey: string, entry: DiscoveryCacheEntry): void {
   if (discoveryMemoryCache.has(cacheKey)) discoveryMemoryCache.delete(cacheKey);
-  discoveryMemoryCache.set(cacheKey, data);
+  discoveryMemoryCache.set(cacheKey, entry);
   while (discoveryMemoryCache.size > DISCOVERY_MEMORY_LIMIT) {
     const oldest = discoveryMemoryCache.keys().next().value;
     if (oldest === undefined) break;
@@ -40,68 +53,88 @@ function rememberDiscoveryCache(cacheKey: string, data: unknown): void {
   }
 }
 
-function readDiscoveryCache<T>(baseKey: string, scopeKey: string): T | null {
+function readDiscoveryCache<T>(baseKey: string, scopeKey: string): DiscoveryCacheEntry<T> | null {
   const cacheKey = `${scopeKey}:${baseKey}`;
   if (discoveryMemoryCache.has(cacheKey)) {
-    const hit = discoveryMemoryCache.get(cacheKey) as T;
+    const hit = discoveryMemoryCache.get(cacheKey) as DiscoveryCacheEntry<T>;
     rememberDiscoveryCache(cacheKey, hit);
     return hit;
   }
   try {
     const raw = localStorage.getItem(`${DISCOVERY_STORAGE_PREFIX}${baseKey}`);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as { scopeKey?: unknown; data?: T } | null;
+    const parsed = JSON.parse(raw) as { scopeKey?: unknown; data?: T; loadedAt?: unknown } | null;
     if (!parsed || typeof parsed !== "object" || parsed.scopeKey !== scopeKey || !("data" in parsed)) {
       return null;
     }
-    const data = parsed.data as T;
-    rememberDiscoveryCache(cacheKey, data);
-    return data;
+    const loadedAt = typeof parsed.loadedAt === "number" && Number.isFinite(parsed.loadedAt) && parsed.loadedAt > 0
+      ? parsed.loadedAt
+      : 0;
+    const entry: DiscoveryCacheEntry<T> = { data: parsed.data as T, loadedAt };
+    rememberDiscoveryCache(cacheKey, entry);
+    return entry;
   } catch {
     return null;
   }
 }
 
-function writeDiscoveryCache<T>(baseKey: string, scopeKey: string, data: T): void {
-  rememberDiscoveryCache(`${scopeKey}:${baseKey}`, data);
+function writeDiscoveryCache<T>(baseKey: string, scopeKey: string, data: T, loadedAt: number): void {
+  rememberDiscoveryCache(`${scopeKey}:${baseKey}`, { data, loadedAt });
   try {
-    localStorage.setItem(`${DISCOVERY_STORAGE_PREFIX}${baseKey}`, JSON.stringify({ scopeKey, data }));
+    localStorage.setItem(`${DISCOVERY_STORAGE_PREFIX}${baseKey}`, JSON.stringify({ scopeKey, data, loadedAt }));
   } catch { /* Storage may be unavailable or full. */ }
 }
 
 /** Retain cached/last good result on refresh (SWR), and never expose another source/line's data. */
 function useDiscoveryData<T>(baseKey: string, request: () => Promise<T>) {
   const { lineEpoch, activeSource } = useSourceState();
-  const scopeKey = `${activeSource?.id ?? "default"}:${lineEpoch}`;
+  const scopeKey = `${activeSource?.id ?? "default"}@${activeSource?.version ?? ""}@${activeSource?.installedAt ?? 0}:${lineEpoch}`;
   const key = `${scopeKey}:${baseKey}`;
   const [state, setState] = useState<{ key: string; data: T | null; loading: boolean; error: string }>(() => {
     const cached = readDiscoveryCache<T>(baseKey, scopeKey);
-    return { key, data: cached, loading: cached === null, error: "" };
+    return { key, data: cached?.data ?? null, loading: cached === null, error: "" };
   });
   const sequence = useRef(0);
   const busy = useRef(false);
   const requestRef = useRef(request);
   requestRef.current = request;
   const load = useCallback(async (manual = false) => {
+    const cached = readDiscoveryCache<T>(baseKey, scopeKey);
+    if (!manual && cached && cached.loadedAt > 0 && Date.now() - cached.loadedAt < DISCOVERY_FRESH_MS) {
+      setState({ key, data: cached.data, loading: false, error: "" });
+      return;
+    }
     if (busy.current) return;
     busy.current = true;
     const token = ++sequence.current;
-    const cached = readDiscoveryCache<T>(baseKey, scopeKey);
+    const startGen = discoveryCacheGen;
     setState(previous => {
-      const existing = previous.key === key && previous.data !== null ? previous.data : cached;
+      const existing = previous.key === key && previous.data !== null ? previous.data : cached?.data ?? null;
       return { key, data: existing, loading: manual || existing === null, error: "" };
     });
     try {
-      const data = await requestRef.current();
+      let pending = !manual ? (discoveryInflight.get(key) as Promise<T> | undefined) : undefined;
+      if (!pending) {
+        const promise = requestRef.current().finally(() => {
+          if (discoveryInflight.get(key) === promise) {
+            discoveryInflight.delete(key);
+          }
+        });
+        discoveryInflight.set(key, promise);
+        pending = promise;
+      }
+      const data = await pending;
+      if (discoveryCacheGen === startGen) {
+        writeDiscoveryCache(baseKey, scopeKey, data, Date.now());
+      }
       if (token === sequence.current) {
-        writeDiscoveryCache(baseKey, scopeKey, data);
         setState({ key, data, loading: false, error: "" });
       }
     } catch (error) {
       if (token === sequence.current) {
         const message = error instanceof Error ? error.message : tr("common.failedToLoadPleaseRetry");
         setState(previous => {
-          const existing = previous.key === key && previous.data !== null ? previous.data : cached;
+          const existing = previous.key === key && previous.data !== null ? previous.data : cached?.data ?? null;
           return {
             key,
             data: existing,
@@ -119,7 +152,7 @@ function useDiscoveryData<T>(baseKey: string, request: () => Promise<T>) {
     void load(false);
     return () => { sequence.current++; busy.current = false; };
   }, [load]);
-  const cached = state.key === key ? state.data : readDiscoveryCache<T>(baseKey, scopeKey);
+  const cached = state.key === key ? state.data : (readDiscoveryCache<T>(baseKey, scopeKey)?.data ?? null);
   return {
     data: cached,
     loading: state.key !== key ? cached === null : state.loading,
@@ -166,7 +199,9 @@ export function TopicsPage({ onBack, wide }: { onBack: () => void; wide: boolean
         {loading && !items.length ? (
           <PosterGridSkeleton count={wide ? 10 : 6} wide={wide} />
         ) : err && !items.length ? (
-          <Empty icon={<TopicIcon size={26} />} title={tr("discover.failedToLoadCollections")} sub={err} action={tr("common.retry")} onAction={load} />
+          <Empty icon={<TopicIcon size={26} />} title={tr("discover.failedToLoadCollections")} sub={err} action={tr("common.retry")} onAction={load}>
+            <ErrorRecoveryActions variant="surface" error={err} onRetry={() => void load()} className="mt-3" />
+          </Empty>
         ) : items.length ? (
           <div className={`grid gap-3.5 ${wide ? "grid-cols-[repeat(auto-fill,minmax(260px,1fr))]" : "grid-cols-2"}`}>
             {items.map((t, index) => (
@@ -345,7 +380,9 @@ export function TopicPage({ slug, name, onBack, wide }: { slug: string; name: st
         {loading && !videos.length ? (
           <PosterGridSkeleton count={wide ? 10 : 6} wide={wide} />
         ) : error && !videos.length ? (
-          <Empty icon={<TopicIcon size={26} />} title={tr("common.loadFailed")} sub={error} action={tr("common.retry")} onAction={() => void load(1, true)} />
+          <Empty icon={<TopicIcon size={26} />} title={tr("common.loadFailed")} sub={error} action={tr("common.retry")} onAction={() => void load(1, true)}>
+            <ErrorRecoveryActions variant="surface" error={error} onRetry={() => void load(1, true)} className="mt-3" />
+          </Empty>
         ) : videos.length ? (
           <Masonry videos={videos} scopeKey={slug} wide={wide} onOpen={(v, visible) => push({ kind: "feed", videoIds: visible.map((x) => x.id), index: visible.findIndex((x) => x.id === v.id), title: topic?.title || name })} />
         ) : (
@@ -669,7 +706,9 @@ export function TagsPage({ onBack, wide }: { onBack: () => void; wide: boolean }
         {loading && !groups.length ? (
           <div className="flex justify-center py-12"><Loader className="w-8 h-8" /></div>
         ) : err && !groups.length ? (
-          <Empty icon={<TagIcon size={26} />} title={tr("discover.failedToLoadTags")} sub={err} action={tr("common.retry")} onAction={() => void refresh()} />
+          <Empty icon={<TagIcon size={26} />} title={tr("discover.failedToLoadTags")} sub={err} action={tr("common.retry")} onAction={() => void refresh()}>
+            <ErrorRecoveryActions variant="surface" error={err} onRetry={() => void refresh()} className="mt-3" />
+          </Empty>
         ) : groups.length ? (
           filterActive && filteredGroups.length === 0 ? (
             <Empty
@@ -709,9 +748,10 @@ export function TagsPage({ onBack, wide }: { onBack: () => void; wide: boolean }
 
 /* ================= 标签视频页 ================= */
 export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string; onBack: () => void; wide: boolean }) {
+  const locale = useLocale();
   const { push } = useNavigationActions();
   const toast = useToast();
-  const { lineEpoch, capabilities } = useSourceState();
+  const { lineEpoch, capabilities, activeSource } = useSourceState();
   const { preferences, storageError, isTagBlocked, blockTags, unblockTag, blockReason, isTagPinned, togglePinnedTag } = useContentPreferences();
   const filtering = !preferences.paused && (preferences.blockedTags.length > 0 || preferences.hideUntagged);
   const blockReasonRef = useRef(blockReason);
@@ -724,6 +764,21 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
   const [videos, setVideos] = useState<VideoCard[]>([]);
   const [metricSort, setMetricSort] = useState<VideoSortMetric>("default");
   const [metricDirection, setMetricDirection] = useState<VideoSortDirection>("desc");
+  // Server list sorts (catalog.sorts): when the source declares them, the tag
+  // page offers them in place of the local metric menu (Category.tsx pattern).
+  const listSorts = useMemo<ServerSortOption[]>(
+    () => (activeSource?.catalog?.sorts ?? []).map((sort) => resolveCatalogSortTab(sort, tr)).filter((tab) => tab.key),
+    [activeSource?.catalog?.sorts, locale],
+  );
+  const hasListSorts = listSorts.length > 0;
+  const defaultOrderSort = hasListSorts ? catalogSortDefaultKey(activeSource?.catalog?.sorts) : "";
+  const [orderSort, setOrderSort] = useState(defaultOrderSort);
+  // The video loaders read the current server sort through these refs so they
+  // always see the latest key without re-creating the load callbacks.
+  const orderSortRef = useRef(orderSort);
+  const hasListSortsRef = useRef(hasListSorts);
+  orderSortRef.current = orderSort;
+  hasListSortsRef.current = hasListSorts;
   const [workStatus, setWorkStatus] = useState<WorkStatus>("all");
   const [metricVisible, setMetricVisible] = useState(20);
   const [allVideosLoaded, setAllVideosLoaded] = useState(false);
@@ -781,8 +836,11 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
     let totalPages = 1;
     let requestedPages = 1;
     const fetchTagVideos = async (pageNum: number, pageSize: number) => {
+      const serverSort = hasListSortsRef.current ? orderSortRef.current : "";
       try {
-        return await api.tagVideos(tag, pageNum, pageSize);
+        return serverSort
+          ? await api.tagVideos(tag, pageNum, pageSize, serverSort)
+          : await api.tagVideos(tag, pageNum, pageSize);
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error ?? "");
         if ((error as { code?: string } | null)?.code === "SRC_UNSUPPORTED" || /\bSRC_UNSUPPORTED\b|未实现|unimplemented|not implemented/i.test(msg)) {
@@ -829,8 +887,8 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
       setVideoErr(message);
       setAllVideosLoaded(false);
     } finally {
-      allVideosLoading.current = false;
       if (sequence.current.video === token) {
+        allVideosLoading.current = false;
         busy.current.video = false;
         setVideoLoading(false);
       }
@@ -847,7 +905,10 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
       if (kind === "video") {
         let result;
         try {
-          result = await api.tagVideos(tag, next, 20);
+          const serverSort = hasListSortsRef.current ? orderSortRef.current : "";
+          result = serverSort
+            ? await api.tagVideos(tag, next, 20, serverSort)
+            : await api.tagVideos(tag, next, 20);
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error ?? "");
           if ((error as { code?: string } | null)?.code === "SRC_UNSUPPORTED" || /\bSRC_UNSUPPORTED\b|未实现|unimplemented|not implemented/i.test(msg)) {
@@ -928,6 +989,26 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
     if (allVideosLoaded) return;
     void loadAllVideos();
   };
+  const changeOrderSort = (value: string) => {
+    if (value === orderSort) return;
+    if (scrollContainer.current) scrollContainer.current.scrollTop = 0;
+    // The video loaders read the sort through this ref; sync it before the
+    // state settles so the reload below already uses the new key.
+    orderSortRef.current = value;
+    setOrderSort(value);
+    setVideoErr("");
+    if (metricSort !== "default") {
+      setMetricSort("default");
+      setMetricDirection("desc");
+      metricLoaded.current = false;
+    }
+    setVideos([]); setLoadedVideoTag(""); setVideoPage(0); setVideoPages(1); setVideoTotal(0);
+    setAllVideosLoaded(false);
+    setMetricVisible(20);
+    allVideosLoading.current = false;
+    if (workStatus !== "all") void loadAllVideos();
+    else void load("video", 1, true);
+  };
   const changeWorkStatus = (value: WorkStatus) => {
     if (value === workStatus) return;
     if (scrollContainer.current) scrollContainer.current.scrollTop = 0;
@@ -944,12 +1025,14 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
     setVideoPage(0); setPostPage(0); setVideoPages(1); setPostPages(1); setVideoTotal(0); setPostTotal(0);
     setVideoLoading(true); setPostLoading(capabilities.posts); setVideoErr(""); setPostErr("");
     setVideoEmptyStreak(0); setPostEmptyStreak(0);
+    orderSortRef.current = defaultOrderSort;
+    setOrderSort(defaultOrderSort);
     if (scrollContainer.current) scrollContainer.current.scrollTop = 0;
     void load("video", 1, true);
     if (capabilities.posts) void load("post", 1, true);
     else setLoadedPostTag(tag);
     return () => { sequence.current.video++; sequence.current.post++; busy.current.video = false; busy.current.post = false; };
-  }, [load, tag, lineEpoch, capabilities.posts]);
+  }, [load, tag, lineEpoch, capabilities.posts, defaultOrderSort]);
   useEffect(() => { setVideoEmptyStreak(0); setPostEmptyStreak(0); }, [filtering, preferences.blockedTags, preferences.hideUntagged]);
   const videoAutoLoadPaused = filtering && videoEmptyStreak >= AUTO_LOAD_EMPTY_PAGE_LIMIT;
   const postAutoLoadPaused = filtering && postEmptyStreak >= AUTO_LOAD_EMPTY_PAGE_LIMIT;
@@ -958,7 +1041,7 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
     sentinelRef: videoSentinel,
     enabled: !videoErr && !videoLoading
       && (localPaging ? metricVisible < sortedVideos.length : videoPage < videoPages && !videoAutoLoadPaused),
-    watchKey: `${videoPage}:${videoPages}:${videos.length}:${metricSort}:${metricDirection}:${workStatus}:${metricVisible}:${allVideosLoaded}`,
+    watchKey: `${videoPage}:${videoPages}:${videos.length}:${metricSort}:${metricDirection}:${workStatus}:${orderSort}:${metricVisible}:${allVideosLoaded}`,
     onLoadMore: () => {
       if (localPaging) {
         setMetricVisible(count => Math.min(count + 20, sortedVideos.length));
@@ -1026,13 +1109,24 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
           {storageError && <p role="alert" className="mt-2 text-[13px] text-danger">{storageError}</p>}
         </Surface>
         {videoLoading && !visibleVideos.length && <PosterGridSkeleton count={wide ? 10 : 6} wide={wide} className="mb-6" />}
-        {videoErr && !visibleVideos.length && <Empty icon={<TagIcon size={26} />} title={tr("discover.failedToLoadVideos")} sub={videoErr} action={tr("common.retry")} onAction={() => void (localPaging ? loadAllVideos() : load("video", 1, true))} />}
+        {!visibleVideos.length && hasListSorts && !videoLoading && (currentVideos || Boolean(videoErr)) && (
+          <div className="mb-3 flex items-center gap-2">
+            <VideoSortMenu className="ml-auto" value={metricSort} direction={metricDirection} onChange={changeMetricSort}
+              serverOptions={listSorts} serverValue={orderSort} onServerChange={changeOrderSort} />
+          </div>
+        )}
+        {videoErr && !visibleVideos.length && (
+          <Empty icon={<TagIcon size={26} />} title={tr("discover.failedToLoadVideos")} sub={videoErr} action={tr("common.retry")} onAction={() => void (localPaging ? loadAllVideos() : load("video", 1, true))}>
+            <ErrorRecoveryActions variant="surface" error={videoErr} onRetry={() => void (localPaging ? loadAllVideos() : load("video", 1, true))} className="mt-3" />
+          </Empty>
+        )}
         {visibleVideos.length > 0 && <section className="mb-6">
           <div className="mb-3 flex items-center gap-2">
             <TagStatusMenu total={videoTotal} status={workStatus} counts={statusCounts} onChange={changeWorkStatus} />
-            <VideoSortMenu className="ml-auto" value={metricSort} direction={metricDirection} onChange={changeMetricSort} />
+            <VideoSortMenu className="ml-auto" value={metricSort} direction={metricDirection} onChange={changeMetricSort}
+              serverOptions={hasListSorts ? listSorts : undefined} serverValue={orderSort} onServerChange={changeOrderSort} />
           </div>
-          <Masonry videos={visibleVideos} scopeKey={`tag-video:${tag}:${metricSort}:${metricDirection}:${workStatus}`} wide={wide} onOpen={(v, visible) => push({ kind: "feed", videoIds: visible.map(x => x.id), index: visible.findIndex(x => x.id === v.id), title: name })} />
+          <Masonry videos={visibleVideos} scopeKey={`tag-video:${tag}:${metricSort}:${metricDirection}:${workStatus}${hasListSorts ? `:${orderSort}` : ""}`} wide={wide} onOpen={(v, visible) => push({ kind: "feed", videoIds: visible.map(x => x.id), index: visible.findIndex(x => x.id === v.id), title: name })} />
         </section>}
         <div ref={videoSentinel} className="h-2" aria-hidden="true" />
         {videoErr && visibleVideos.length > 0 && <div role="status" className="flex flex-wrap items-center justify-center gap-2 py-2 text-[12px] text-mut"><span>{tr("discover.failedToLoadVideosWithValue", videoErr)}</span><Button onClick={() => void (localPaging ? loadAllVideos() : load("video", videoPage + 1))} className="px-3 text-primary">{tr("common.retry")}</Button></div>}
@@ -1041,15 +1135,27 @@ export function TagPage({ tag, name, onBack, wide }: { tag: string; name: string
 
         {capabilities.posts && <>
           {postLoading && !visiblePosts.length && <PosterGridSkeleton count={wide ? 10 : 6} wide={wide} className="mb-6" />}
-          {postErr && !visiblePosts.length && <Empty icon={<TagIcon size={26} />} title={tr("discover.failedToLoadPosts")} sub={postErr} action={tr("common.retry")} onAction={() => void load("post", 1, true)} />}
+          {postErr && !visiblePosts.length && (
+            <Empty icon={<TagIcon size={26} />} title={tr("discover.failedToLoadPosts")} sub={postErr} action={tr("common.retry")} onAction={() => void load("post", 1, true)}>
+              <ErrorRecoveryActions variant="surface" error={postErr} onRetry={() => void load("post", 1, true)} className="mt-3" />
+            </Empty>
+          )}
           {visiblePosts.length > 0 && <section className="mb-6">
             <div className="mb-3 flex items-baseline gap-2">
               <h2 className="text-[15px] font-bold text-on">{tr("common.posts")}</h2>
               <span className="text-[12px] text-mut tabular-nums">{postTotal}</span>
             </div>
-            <FilteredContent items={visiblePosts} scopeKey={`tag-post:${tag}`}>{shownPosts => <div className={`ios-media-grid ${wide ? "is-wide" : ""}`}>
-              {shownPosts.map(post => <MediaCard key={post.id} itemId={post.id} title={post.title} cover={post.cover} coverFallbacks={post.cover_fallbacks} coverRole="post" subtitle={post.tags?.slice(0, 2).join(" · ")} onOpenId={handleOpenPost} />)}
-            </div>}</FilteredContent>
+            <FilteredContent items={visiblePosts} scopeKey={`tag-post:${tag}`}>{shownPosts => (
+              <VirtualMediaGrid
+                items={shownPosts}
+                wide={wide}
+                scopeKey={`tag-post:${tag}`}
+                getKey={(post) => post.id}
+                renderItem={(post) => (
+                  <MediaCard itemId={post.id} title={post.title} cover={post.cover} coverFallbacks={post.cover_fallbacks} coverRole="post" subtitle={post.tags?.slice(0, 2).join(" · ")} onOpenId={handleOpenPost} />
+                )}
+              />
+            )}</FilteredContent>
           </section>}
           <div ref={postSentinel} className="h-2" aria-hidden="true" />
           {postErr && visiblePosts.length > 0 && <div role="status" className="flex flex-wrap items-center justify-center gap-2 py-2 text-[12px] text-mut"><span>{tr("discover.failedToLoadPostsWithValue", postErr)}</span><Button onClick={() => void load("post", postPage + 1)} className="px-3 text-primary">{tr("common.retry")}</Button></div>}

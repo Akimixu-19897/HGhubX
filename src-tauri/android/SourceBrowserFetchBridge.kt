@@ -209,7 +209,21 @@ internal object BrowserFetchPolicy {
       (path == "/recaptcha" || path.startsWith("/recaptcha/"))
   }
 
-  fun isUrlAllowed(rawUrl: String?, origins: List<String>, isMainFrame: Boolean): Boolean {
+  fun safeHost(rawUrl: String?): String {
+    val trimmed = rawUrl?.trim().orEmpty()
+    if (trimmed.isEmpty() || trimmed == "about:blank") return ""
+    val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return ""
+    val scheme = uri.scheme?.lowercase().orEmpty()
+    if (scheme != "https" && scheme != "http") return ""
+    return uri.host.orEmpty()
+  }
+
+  fun isUrlAllowed(
+    rawUrl: String?,
+    origins: List<String>,
+    isMainFrame: Boolean,
+    allowAnyHttpsNav: Boolean = false,
+  ): Boolean {
     val trimmed = rawUrl?.trim().orEmpty()
     if (isAllowedAboutUrl(trimmed)) return true
     if (!isMainFrame && trimmed.lowercase().startsWith("blob:")) {
@@ -217,13 +231,16 @@ internal object BrowserFetchPolicy {
       if (inner.startsWith("null/")) return true
       val innerUri = runCatching { Uri.parse(inner) }.getOrNull() ?: return false
       if (!innerUri.scheme.equals("https", ignoreCase = true)) return false
-      return isUrlAllowed(inner, origins, false)
+      return isUrlAllowed(inner, origins, false, allowAnyHttpsNav)
     }
     if (hasBackslashInAuthority(trimmed)) return false
     val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return false
     if (!uri.scheme.equals("https", ignoreCase = true)) return false
     if (!uri.userInfo.isNullOrEmpty()) return false
     if (isBlockedHost(uri.host)) return false
+    if (allowAnyHttpsNav) {
+      return true
+    }
     if (!isMainFrame && isChallengeSubframeUrl(uri)) {
       return true
     }
@@ -315,6 +332,7 @@ internal object BrowserFetchPolicy {
     value: String? = null,
     loadSeq: Long = 0L,
     userCancelled: Boolean = false,
+    userConfirmed: Boolean = false,
     hiddenOnNav: Boolean = false,
     cookies: JSONObject = JSONObject(),
     error: String? = null,
@@ -326,6 +344,7 @@ internal object BrowserFetchPolicy {
     obj.put("value", value ?: JSONObject.NULL)
     obj.put("loadSeq", loadSeq)
     obj.put("userCancelled", userCancelled)
+    obj.put("userConfirmed", userConfirmed)
     obj.put("hiddenOnNav", hiddenOnNav)
     obj.put("cookies", cookies)
     obj.put("error", error ?: JSONObject.NULL)
@@ -489,6 +508,18 @@ internal class BrowserFetchClient(
     mainHandler.removeCallbacks(interactiveHidePauseRunnable)
   }
 
+  fun pauseIdleSessions() {
+    if (destroyed) return
+    mainHandler.post {
+      if (destroyed || interactiveVisible) return@post
+      val messenger = serviceMessenger ?: return@post
+      val msg = Message.obtain(null, SourceBrowserFetchService.MSG_PAUSE_IDLE)
+      try {
+        messenger.send(msg)
+      } catch (_: Throwable) {}
+    }
+  }
+
   fun browserFetch(payloadJson: String): Boolean {
     if (destroyed) return false
     val obj = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return false
@@ -546,6 +577,10 @@ internal class BrowserFetchClient(
       val visible = obj.optBoolean("visible", false)
       val title = obj.optString("title", "").trim()
       val dark = obj.optBoolean("dark", true)
+      val manualCapture = obj.optBoolean("manualCapture", false)
+      val saveLabel = obj.optString("saveLabel", "").trim()
+      val reloadLabel = obj.optString("reloadLabel", "").trim()
+      val cancelLabel = obj.optString("cancelLabel", "").trim()
       if (visible) {
         val act = activityRef.get()
         if (!allowInteractive || BrowserFetchPolicy.isTvDevice(act ?: appContext)) {
@@ -577,6 +612,10 @@ internal class BrowserFetchClient(
           putExtra(SourceBrowserFetchService.EXTRA_SOURCE_ID, sourceId.ifEmpty { "default" })
           putExtra(SourceBrowserFetchService.EXTRA_TITLE, title)
           putExtra(SourceBrowserFetchService.EXTRA_DARK, dark)
+          putExtra(SourceBrowserFetchService.EXTRA_MANUAL_CAPTURE, manualCapture)
+          putExtra(SourceBrowserFetchService.EXTRA_SAVE_LABEL, saveLabel)
+          putExtra(SourceBrowserFetchService.EXTRA_RELOAD_LABEL, reloadLabel)
+          putExtra(SourceBrowserFetchService.EXTRA_CANCEL_LABEL, cancelLabel)
           putExtra(SourceBrowserFetchService.EXTRA_SHOW_TOKEN, token)
         }
         try {
@@ -817,16 +856,27 @@ internal class FetchSession(
   val webView: WebView,
 ) {
   @Volatile var allowedOrigins: List<String> = emptyList()
+  @Volatile var allowAnyHttpsNav: Boolean = false
+  @Volatile var manualCapture: Boolean = false
+  @Volatile var initialUrl: String = ""
   @Volatile var lastStatus: Int = 0
   @Volatile var loadSeq: Long = 0L
   @Volatile var loadError: String? = null
   @Volatile var userCancelled: Boolean = false
+  @Volatile var userConfirmed: Boolean = false
   @Volatile var autoHiddenOnNav: Boolean = false
   @Volatile var destroyed: Boolean = false
+  @Volatile var paused: Boolean = false
+  var inFlightEvals: Int = 0
+  var loadingMainFrame: Boolean = false
+  var idlePauseRunnable: Runnable? = null
 }
 
 internal object BrowserFetchSessionPool {
-  private const val MAX_SESSIONS = 8
+  private const val MAX_SESSIONS = 4
+  private const val IDLE_PAUSE_DELAY_MS = 5000L
+  private const val NAV_FALLBACK_PAUSE_DELAY_MS = 15000L
+  private val mainHandler = Handler(Looper.getMainLooper())
   private val sessions = LinkedHashMap<String, FetchSession>(4, 0.75f, true)
   private var activeActivity: SourceBrowserFetchActivity? = null
   private var hiddenUpToToken: Long = 0L
@@ -835,6 +885,91 @@ internal object BrowserFetchSessionPool {
     val key = sourceId.ifEmpty { "default" }
     val session = sessions[key]
     return if (session != null && !session.destroyed) session else null
+  }
+
+  fun resumeSession(session: FetchSession) {
+    if (session.destroyed) return
+    session.idlePauseRunnable?.let { mainHandler.removeCallbacks(it) }
+    session.idlePauseRunnable = null
+    session.paused = false
+    runCatching {
+      session.webView.resumeTimers()
+      session.webView.onResume()
+    }
+  }
+
+  private fun pauseTimersIfAllIdle() {
+    if (activeActivity != null) return
+    val live = sessions.values.filter { !it.destroyed }
+    if (live.isNotEmpty() && live.all { it.paused }) {
+      runCatching { live.first().webView.pauseTimers() }
+    }
+  }
+
+  fun pauseSessionIfIdle(session: FetchSession, forceImmediate: Boolean = false) {
+    if (session.destroyed) return
+    if (activeActivity?.currentSourceId == session.sourceId) return
+    if (!forceImmediate && (session.inFlightEvals > 0 || session.loadingMainFrame)) return
+    session.idlePauseRunnable?.let { mainHandler.removeCallbacks(it) }
+    session.idlePauseRunnable = null
+    if (!session.paused) {
+      runCatching { session.webView.onPause() }
+      session.paused = true
+    }
+    pauseTimersIfAllIdle()
+  }
+
+  fun scheduleIdlePause(session: FetchSession, delayMs: Long = IDLE_PAUSE_DELAY_MS) {
+    session.idlePauseRunnable?.let { mainHandler.removeCallbacks(it) }
+    session.idlePauseRunnable = null
+    if (session.destroyed) return
+    val runnable = Runnable {
+      session.idlePauseRunnable = null
+      pauseSessionIfIdle(session, forceImmediate = false)
+    }
+    session.idlePauseRunnable = runnable
+    mainHandler.postDelayed(runnable, delayMs)
+  }
+
+  fun scheduleNavFallbackPause(session: FetchSession) {
+    session.idlePauseRunnable?.let { mainHandler.removeCallbacks(it) }
+    session.idlePauseRunnable = null
+    if (session.destroyed) return
+    val runnable = Runnable {
+      session.idlePauseRunnable = null
+      session.loadingMainFrame = false
+      pauseSessionIfIdle(session, forceImmediate = false)
+    }
+    session.idlePauseRunnable = runnable
+    mainHandler.postDelayed(runnable, NAV_FALLBACK_PAUSE_DELAY_MS)
+  }
+
+  fun pauseAllIdleSessions() {
+    val activeId = activeActivity?.currentSourceId
+    for (session in sessions.values) {
+      if (session.destroyed || session.sourceId == activeId) continue
+      session.idlePauseRunnable?.let { mainHandler.removeCallbacks(it) }
+      session.idlePauseRunnable = null
+      if (!session.paused) {
+        runCatching { session.webView.onPause() }
+        session.paused = true
+      }
+    }
+    pauseTimersIfAllIdle()
+  }
+
+  fun pauseActivitySession(session: FetchSession) {
+    if (session.destroyed) return
+    session.idlePauseRunnable?.let { mainHandler.removeCallbacks(it) }
+    session.idlePauseRunnable = null
+    if (!session.paused) {
+      runCatching { session.webView.onPause() }
+      session.paused = true
+    }
+    val live = sessions.values.filter { !it.destroyed }
+    if (live.isNotEmpty() && live.all { it.paused }) {
+      runCatching { session.webView.pauseTimers() }
+    }
   }
 
   fun getOrCreate(appContext: Context, sourceId: String): FetchSession {
@@ -854,12 +989,21 @@ internal object BrowserFetchSessionPool {
         session.lastStatus = 0
         session.loadError = null
         if (!url.isNullOrBlank() && url != "about:blank") {
-          autoHideOnNavigation(session)
+          session.loadingMainFrame = true
+          updateActiveHost(session, BrowserFetchPolicy.safeHost(url))
+          if (!session.manualCapture) {
+            autoHideOnNavigation(session)
+          }
         }
       }
 
       override fun onPageFinished(view: WebView?, url: String?) {
+        session.loadingMainFrame = false
         session.loadSeq += 1L
+        if (!url.isNullOrBlank() && url != "about:blank") {
+          updateActiveHost(session, BrowserFetchPolicy.safeHost(url))
+        }
+        scheduleIdlePause(session)
       }
 
       override fun onReceivedHttpError(
@@ -878,20 +1022,32 @@ internal object BrowserFetchSessionPool {
         error: WebResourceError?,
       ) {
         if (request?.isForMainFrame == true) {
+          session.loadingMainFrame = false
           session.loadError = "error.sourceBrowserFetchFailed"
           session.loadSeq += 1L
+          scheduleIdlePause(session)
         }
       }
 
       override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
         val target = request?.url?.toString()
         val isMain = request?.isForMainFrame ?: true
-        return !BrowserFetchPolicy.isUrlAllowed(target, session.allowedOrigins, isMain)
+        return !BrowserFetchPolicy.isUrlAllowed(
+          target,
+          session.allowedOrigins,
+          isMain,
+          session.allowAnyHttpsNav,
+        )
       }
 
       @Deprecated("Deprecated in Java")
       override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-        return !BrowserFetchPolicy.isUrlAllowed(url, session.allowedOrigins, true)
+        return !BrowserFetchPolicy.isUrlAllowed(
+          url,
+          session.allowedOrigins,
+          true,
+          session.allowAnyHttpsNav,
+        )
       }
 
       override fun shouldInterceptRequest(
@@ -996,9 +1152,16 @@ internal object BrowserFetchSessionPool {
     }
   }
 
-  fun autoHideOnNavigation(session: FetchSession) {
+  fun updateActiveHost(session: FetchSession, host: String) {
     val act = activeActivity ?: return
     if (act.currentSourceId == session.sourceId) {
+      act.updateHost(host)
+    }
+  }
+
+  fun autoHideOnNavigation(session: FetchSession) {
+    val act = activeActivity ?: return
+    if (act.currentSourceId == session.sourceId && !session.manualCapture) {
       session.autoHiddenOnNav = true
       act.hideSilentlyOnNavigation()
     }
@@ -1065,6 +1228,10 @@ internal object BrowserFetchSessionPool {
   private fun destroySession(session: FetchSession) {
     if (session.destroyed) return
     session.destroyed = true
+    session.idlePauseRunnable?.let { mainHandler.removeCallbacks(it) }
+    session.idlePauseRunnable = null
+    session.loadingMainFrame = false
+    session.inFlightEvals = 0
     val wv = session.webView
     runCatching {
       (wv.parent as? ViewGroup)?.removeView(wv)
@@ -1076,6 +1243,7 @@ internal object BrowserFetchSessionPool {
       wv.onPause()
       wv.destroy()
     }
+    pauseTimersIfAllIdle()
   }
 
   private fun clearIsolatedStorage() {
@@ -1134,6 +1302,9 @@ class SourceBrowserFetchService : Service() {
         val hideToken = data.getLong(EXTRA_HIDE_TOKEN, 0L)
         BrowserFetchSessionPool.clear(sourceId, hideToken)
       }
+      MSG_PAUSE_IDLE -> {
+        BrowserFetchSessionPool.pauseAllIdleSessions()
+      }
       MSG_OP -> {
         data.classLoader = ResultReceiver::class.java.classLoader
         val payloadJson = data.getString(EXTRA_PAYLOAD) ?: return
@@ -1161,7 +1332,8 @@ class SourceBrowserFetchService : Service() {
       "navigate" -> {
         val url = obj.optString("url", "").trim()
         val origins = BrowserFetchPolicy.parseOrigins(obj.optJSONArray("allowedOrigins"))
-        if (url.isEmpty() || !BrowserFetchPolicy.isUrlAllowed(url, origins, true)) {
+        val allowAnyHttpsNav = obj.optBoolean("allowAnyHttpsNav", false)
+        if (url.isEmpty() || !BrowserFetchPolicy.isUrlAllowed(url, origins, true, allowAnyHttpsNav)) {
           deliver(
             receiver,
             BrowserFetchPolicy.buildResultJson(
@@ -1176,17 +1348,20 @@ class SourceBrowserFetchService : Service() {
         val wv = session.webView
         runCatching { wv.stopLoading() }
         session.allowedOrigins = origins
+        session.allowAnyHttpsNav = allowAnyHttpsNav
+        session.manualCapture = false
+        session.initialUrl = url
         session.lastStatus = 0
         session.loadError = null
         session.userCancelled = false
+        session.userConfirmed = false
         session.autoHiddenOnNav = false
         val seqBefore = session.loadSeq
         BrowserFetchPolicy.injectCookies(url, obj.optJSONObject("cookies"))
-        runCatching {
-          wv.resumeTimers()
-          wv.onResume()
-        }
+        BrowserFetchSessionPool.resumeSession(session)
+        session.loadingMainFrame = true
         wv.loadUrl(url)
+        BrowserFetchSessionPool.scheduleNavFallbackPause(session)
         val nativeUrl = runCatching { wv.url.orEmpty() }.getOrDefault("")
         deliver(
           receiver,
@@ -1209,8 +1384,28 @@ class SourceBrowserFetchService : Service() {
           )
           return
         }
+        if (session.userCancelled || session.userConfirmed) {
+          val nativeUrl = runCatching { session.webView.url.orEmpty() }.getOrDefault("")
+          deliver(
+            receiver,
+            BrowserFetchPolicy.buildResultJson(
+              ok = true,
+              status = session.lastStatus,
+              url = nativeUrl,
+              loadSeq = session.loadSeq,
+              userCancelled = session.userCancelled,
+              userConfirmed = session.userConfirmed,
+              hiddenOnNav = session.autoHiddenOnNav,
+              error = session.loadError,
+            ),
+          )
+          return
+        }
+        BrowserFetchSessionPool.resumeSession(session)
+        session.inFlightEvals += 1
         try {
           session.webView.evaluateJavascript(script) { raw ->
+            session.inFlightEvals = (session.inFlightEvals - 1).coerceAtLeast(0)
             if (session.destroyed) {
               deliver(
                 receiver,
@@ -1221,6 +1416,7 @@ class SourceBrowserFetchService : Service() {
               )
               return@evaluateJavascript
             }
+            BrowserFetchSessionPool.scheduleIdlePause(session)
             val value = BrowserFetchPolicy.unwrapEvalValue(raw)
             val nativeUrl = runCatching { session.webView.url.orEmpty() }.getOrDefault("")
             deliver(
@@ -1232,12 +1428,15 @@ class SourceBrowserFetchService : Service() {
                 value = value,
                 loadSeq = session.loadSeq,
                 userCancelled = session.userCancelled,
+                userConfirmed = session.userConfirmed,
                 hiddenOnNav = session.autoHiddenOnNav,
                 error = session.loadError,
               ),
             )
           }
         } catch (_: Throwable) {
+          session.inFlightEvals = (session.inFlightEvals - 1).coerceAtLeast(0)
+          BrowserFetchSessionPool.scheduleIdlePause(session)
           deliver(
             receiver,
             BrowserFetchPolicy.buildResultJson(ok = false, error = "error.sourceBrowserFetchFailed"),
@@ -1332,6 +1531,7 @@ class SourceBrowserFetchService : Service() {
   companion object {
     const val MSG_OP = 1
     const val MSG_CLEAR = 2
+    const val MSG_PAUSE_IDLE = 3
     const val EXTRA_PAYLOAD = "payload"
     const val EXTRA_RECEIVER = "receiver"
     const val EXTRA_RESULT_JSON = "resultJson"
@@ -1339,6 +1539,10 @@ class SourceBrowserFetchService : Service() {
     const val EXTRA_SOURCE_ID = "sourceId"
     const val EXTRA_TITLE = "title"
     const val EXTRA_DARK = "dark"
+    const val EXTRA_MANUAL_CAPTURE = "manualCapture"
+    const val EXTRA_SAVE_LABEL = "saveLabel"
+    const val EXTRA_RELOAD_LABEL = "reloadLabel"
+    const val EXTRA_CANCEL_LABEL = "cancelLabel"
     const val EXTRA_SHOW_TOKEN = "showToken"
     const val EXTRA_HIDE_TOKEN = "hideToken"
     const val RESULT_OK = 1
@@ -1351,21 +1555,76 @@ class SourceBrowserFetchActivity : AppCompatActivity() {
   private var attachedSession: FetchSession? = null
   private var detached = false
   private var darkTheme = true
+  private var manualCapture = false
+  private var saveLabel = ""
+  private var reloadLabel = ""
+  private var cancelLabel = ""
   private var backdrop: FrameLayout? = null
   private var card: LinearLayout? = null
   private var topChromeView: LinearLayout? = null
   private var headerDividerView: View? = null
   private var titleView: TextView? = null
+  private var hostView: TextView? = null
+  private var reloadButtonView: TextView? = null
   private var closeButtonView: TextView? = null
   private var webSlotView: FrameLayout? = null
   private var webVeilView: FrameLayout? = null
   private var veilSpinnerView: ProgressBar? = null
+  private var footerDividerView: View? = null
+  private var footerView: LinearLayout? = null
+  private var footerCancelButtonView: TextView? = null
+  private var footerSaveButtonView: TextView? = null
+
+  private fun applyCardSize(manual: Boolean) {
+    val cardColumn = card ?: return
+    val dm = resources.displayMetrics
+    val cardWidth = if (manual) {
+      minOf((dm.widthPixels - dp(24)).coerceAtLeast(dp(300)), dp(520))
+    } else {
+      minOf((dm.widthPixels - dp(32)).coerceAtLeast(dp(300)), dp(400))
+    }
+    val cardHeight = if (manual) {
+      minOf((dm.heightPixels * 0.80f).toInt().coerceAtLeast(dp(380)), dp(620))
+    } else {
+      minOf((dm.heightPixels * 0.56f).toInt().coerceAtLeast(dp(320)), dp(420))
+    }
+    cardColumn.layoutParams = FrameLayout.LayoutParams(cardWidth, cardHeight, Gravity.CENTER)
+  }
+
+  private fun applyModeAndLabels(
+    manual: Boolean,
+    save: String,
+    reload: String,
+    cancel: String,
+  ) {
+    manualCapture = manual
+    saveLabel = save
+    reloadLabel = reload
+    cancelLabel = cancel
+    reloadButtonView?.contentDescription = reload.ifEmpty { "↻" }
+    closeButtonView?.contentDescription = cancel.ifEmpty { "✕" }
+    footerCancelButtonView?.text = cancel.ifEmpty { "✕" }
+    footerSaveButtonView?.text = save.ifEmpty { "✓" }
+    val footerVis = if (manual) View.VISIBLE else View.GONE
+    footerDividerView?.visibility = footerVis
+    footerView?.visibility = footerVis
+    applyCardSize(manual)
+  }
+
+  internal fun updateHost(host: String) {
+    val clean = host.trim()
+    hostView?.let { tv ->
+      tv.text = clean
+      tv.visibility = if (clean.isEmpty()) View.GONE else View.VISIBLE
+    }
+  }
 
   private fun applyTheme(dark: Boolean) {
     darkTheme = dark
-    // Match HGhubX `--ios-scrim`, `--p-bg`, `--p-on`, `--p-mut`, `--ios-edge`.
+    // Match HGhubX `--ios-scrim`, `--p-bg`, `--p-s2`, `--p-on`, `--p-mut`, `--ios-edge`.
     val scrimColor = Color.parseColor(if (dark) "#8C000000" else "#4D1C1B18")
     val bgColor = Color.parseColor(if (dark) "#191919" else "#EEECE7")
+    val surface2Color = Color.parseColor(if (dark) "#2A2A2A" else "#E1DED7")
     val fgColor = Color.parseColor(if (dark) "#F4F1EB" else "#25241F")
     val mutColor = Color.parseColor(if (dark) "#9E9990" else "#6E6A62")
     val edgeColor = Color.parseColor(if (dark) "#1FFFFFFF" else "#1F3C3830")
@@ -1383,10 +1642,30 @@ class SourceBrowserFetchActivity : AppCompatActivity() {
     topChromeView?.setBackgroundColor(bgColor)
     headerDividerView?.setBackgroundColor(edgeColor)
     titleView?.setTextColor(fgColor)
+    hostView?.setTextColor(mutColor)
+    reloadButtonView?.setTextColor(mutColor)
     closeButtonView?.setTextColor(mutColor)
     webSlotView?.setBackgroundColor(bgColor)
     webVeilView?.setBackgroundColor(bgColor)
     veilSpinnerView?.indeterminateTintList = ColorStateList.valueOf(mutColor)
+    footerDividerView?.setBackgroundColor(edgeColor)
+    footerView?.setBackgroundColor(bgColor)
+    footerCancelButtonView?.apply {
+      setTextColor(fgColor)
+      background = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(12).toFloat()
+        setColor(surface2Color)
+      }
+    }
+    footerSaveButtonView?.apply {
+      setTextColor(bgColor)
+      background = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(12).toFloat()
+        setColor(fgColor)
+      }
+    }
     attachedSession?.webView?.setBackgroundColor(bgColor)
   }
 
@@ -1399,6 +1678,14 @@ class SourceBrowserFetchActivity : AppCompatActivity() {
     val sourceId = intent?.getStringExtra(SourceBrowserFetchService.EXTRA_SOURCE_ID)?.trim().orEmpty()
     val title = intent?.getStringExtra(SourceBrowserFetchService.EXTRA_TITLE)?.trim().orEmpty()
     val initialDark = intent?.getBooleanExtra(SourceBrowserFetchService.EXTRA_DARK, true) ?: true
+    val initialManual =
+      intent?.getBooleanExtra(SourceBrowserFetchService.EXTRA_MANUAL_CAPTURE, false) ?: false
+    val initialSave =
+      intent?.getStringExtra(SourceBrowserFetchService.EXTRA_SAVE_LABEL)?.trim().orEmpty()
+    val initialReload =
+      intent?.getStringExtra(SourceBrowserFetchService.EXTRA_RELOAD_LABEL)?.trim().orEmpty()
+    val initialCancel =
+      intent?.getStringExtra(SourceBrowserFetchService.EXTRA_CANCEL_LABEL)?.trim().orEmpty()
     val session = if (BrowserFetchSessionPool.isShowTokenHidden(showToken)) {
       null
     } else {
@@ -1409,10 +1696,6 @@ class SourceBrowserFetchActivity : AppCompatActivity() {
       finish()
       return
     }
-
-    val dm = resources.displayMetrics
-    val cardWidth = minOf((dm.widthPixels - dp(32)).coerceAtLeast(dp(300)), dp(400))
-    val cardHeight = minOf((dm.heightPixels * 0.48f).toInt().coerceAtLeast(dp(290)), dp(340))
 
     val rootBackdrop = FrameLayout(this).apply {
       layoutParams = ViewGroup.LayoutParams(
@@ -1426,14 +1709,13 @@ class SourceBrowserFetchActivity : AppCompatActivity() {
       orientation = LinearLayout.VERTICAL
       clipToOutline = true
       elevation = dp(14).toFloat()
-      layoutParams = FrameLayout.LayoutParams(cardWidth, cardHeight, Gravity.CENTER)
     }
     card = cardColumn
 
     val topChrome = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
-      setPadding(dp(18), dp(8), dp(6), dp(8))
+      setPadding(dp(16), dp(8), dp(6), dp(8))
       layoutParams = LinearLayout.LayoutParams(
         LinearLayout.LayoutParams.MATCH_PARENT,
         LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -1441,24 +1723,49 @@ class SourceBrowserFetchActivity : AppCompatActivity() {
     }
     topChromeView = topChrome
 
+    val titleStack = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+    }
+
     val titleTv = TextView(this).apply {
       text = title
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
       typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
       maxLines = 1
       ellipsize = TextUtils.TruncateAt.END
-      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
     }
     titleView = titleTv
 
+    val hostTv = TextView(this).apply {
+      text = ""
+      visibility = View.GONE
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+      maxLines = 1
+      ellipsize = TextUtils.TruncateAt.END
+    }
+    hostView = hostTv
+    titleStack.addView(titleTv)
+    titleStack.addView(hostTv)
+
+    val reloadBtn = TextView(this).apply {
+      text = "↻"
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+      gravity = Gravity.CENTER
+      minWidth = dp(40)
+      minHeight = dp(40)
+      setPadding(dp(8), dp(6), dp(8), dp(6))
+      setOnClickListener { reloadCurrentPage() }
+    }
+    reloadButtonView = reloadBtn
+
     val closeBtn = TextView(this).apply {
       text = "✕"
-      contentDescription = getString(android.R.string.cancel)
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
       gravity = Gravity.CENTER
-      minWidth = dp(44)
-      minHeight = dp(44)
-      setPadding(dp(10), dp(8), dp(10), dp(8))
+      minWidth = dp(40)
+      minHeight = dp(40)
+      setPadding(dp(8), dp(6), dp(8), dp(6))
       setOnClickListener { detachAndFinish(markCancelled = true) }
     }
     closeButtonView = closeBtn
@@ -1496,13 +1803,73 @@ class SourceBrowserFetchActivity : AppCompatActivity() {
     webVeilView = veil
     veilSpinnerView = spinner
 
-    topChrome.addView(titleTv)
+    val footerDiv = View(this).apply {
+      layoutParams = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT,
+        dp(1),
+      )
+    }
+    footerDividerView = footerDiv
+
+    val footer = LinearLayout(this).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER_VERTICAL
+      setPadding(dp(14), dp(10), dp(14), dp(10))
+      layoutParams = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+      )
+    }
+    footerView = footer
+
+    val footerCancelBtn = TextView(this).apply {
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+      gravity = Gravity.CENTER
+      minHeight = dp(40)
+      setPadding(dp(16), dp(8), dp(16), dp(8))
+      maxLines = 1
+      ellipsize = TextUtils.TruncateAt.END
+      layoutParams = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+        dp(40),
+      ).apply {
+        marginEnd = dp(10)
+      }
+      setOnClickListener { detachAndFinish(markCancelled = true) }
+    }
+    footerCancelButtonView = footerCancelBtn
+
+    val footerSaveBtn = TextView(this).apply {
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+      typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+      gravity = Gravity.CENTER
+      minHeight = dp(40)
+      setPadding(dp(16), dp(8), dp(16), dp(8))
+      maxLines = 1
+      ellipsize = TextUtils.TruncateAt.END
+      layoutParams = LinearLayout.LayoutParams(
+        0,
+        dp(40),
+        1f,
+      )
+      setOnClickListener { confirmAndFinish() }
+    }
+    footerSaveButtonView = footerSaveBtn
+
+    footer.addView(footerCancelBtn)
+    footer.addView(footerSaveBtn)
+
+    topChrome.addView(titleStack)
+    topChrome.addView(reloadBtn)
     topChrome.addView(closeBtn)
     cardColumn.addView(topChrome)
     cardColumn.addView(divider)
     cardColumn.addView(webSlot)
+    cardColumn.addView(footerDiv)
+    cardColumn.addView(footer)
     rootBackdrop.addView(cardColumn)
     setContentView(rootBackdrop)
+    applyModeAndLabels(initialManual, initialSave, initialReload, initialCancel)
     applyTheme(initialDark)
 
     ViewCompat.setOnApplyWindowInsetsListener(rootBackdrop) { _, insets ->
@@ -1511,10 +1878,10 @@ class SourceBrowserFetchActivity : AppCompatActivity() {
       )
       val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
       rootBackdrop.setPadding(
-        bars.left + dp(16),
-        bars.top + dp(16),
-        bars.right + dp(16),
-        maxOf(bars.bottom, ime.bottom) + dp(16),
+        bars.left + dp(12),
+        bars.top + dp(12),
+        bars.right + dp(12),
+        maxOf(bars.bottom, ime.bottom) + dp(12),
       )
       insets
     }
@@ -1542,17 +1909,45 @@ class SourceBrowserFetchActivity : AppCompatActivity() {
       .ifEmpty { "default" }
     val nextTitle = intent.getStringExtra(SourceBrowserFetchService.EXTRA_TITLE)?.trim().orEmpty()
     val nextDark = intent.getBooleanExtra(SourceBrowserFetchService.EXTRA_DARK, darkTheme)
+    val nextManual = intent.getBooleanExtra(SourceBrowserFetchService.EXTRA_MANUAL_CAPTURE, manualCapture)
+    val nextSave = intent.getStringExtra(SourceBrowserFetchService.EXTRA_SAVE_LABEL)?.trim().orEmpty()
+    val nextReload = intent.getStringExtra(SourceBrowserFetchService.EXTRA_RELOAD_LABEL)?.trim().orEmpty()
+    val nextCancel = intent.getStringExtra(SourceBrowserFetchService.EXTRA_CANCEL_LABEL)?.trim().orEmpty()
     titleView?.text = nextTitle
+    applyModeAndLabels(nextManual, nextSave, nextReload, nextCancel)
     applyTheme(nextDark)
+    attachedSession?.manualCapture = nextManual
     if (nextSourceId != currentSourceId) {
       val nextSession = BrowserFetchSessionPool.get(nextSourceId)
       if (nextSession == null) {
         detachAndFinish(markCancelled = false)
         return
       }
-      detachCurrentWebView(markCancelled = false)
+      detachCurrentWebView(markCancelled = false, markConfirmed = false)
       detached = false
       attachSession(nextSession)
+    }
+  }
+
+  private fun reloadCurrentPage() {
+    val session = attachedSession ?: return
+    if (session.destroyed) return
+    val wv = session.webView
+    val cur = runCatching { wv.url.orEmpty() }.getOrDefault("")
+    if (cur.isNotEmpty() && cur != "about:blank") {
+      runCatching { wv.reload() }
+    } else if (session.initialUrl.isNotEmpty()) {
+      runCatching { wv.loadUrl(session.initialUrl) }
+    }
+  }
+
+  private fun confirmAndFinish() {
+    if (detached) return
+    detached = true
+    BrowserFetchSessionPool.onActivityDetached(this)
+    detachCurrentWebView(markCancelled = false, markConfirmed = true)
+    if (!isFinishing && !isDestroyed) {
+      finish()
     }
   }
 
@@ -1560,6 +1955,8 @@ class SourceBrowserFetchActivity : AppCompatActivity() {
     val slot = webSlotView ?: return
     currentSourceId = session.sourceId
     attachedSession = session
+    session.manualCapture = manualCapture
+    session.userConfirmed = false
     session.autoHiddenOnNav = false
     BrowserFetchSessionPool.attachActivity(this)
     val wv = session.webView
@@ -1570,12 +1967,11 @@ class SourceBrowserFetchActivity : AppCompatActivity() {
       FrameLayout.LayoutParams.MATCH_PARENT,
       FrameLayout.LayoutParams.MATCH_PARENT,
     )
+    val initialHost = BrowserFetchPolicy.safeHost(runCatching { wv.url }.getOrNull() ?: session.initialUrl)
+    updateHost(initialHost)
     webVeilView?.visibility = View.GONE
     slot.addView(wv, 0)
-    runCatching {
-      wv.resumeTimers()
-      wv.onResume()
-    }
+    BrowserFetchSessionPool.resumeSession(session)
   }
 
   internal fun hideSilentlyOnNavigation() {
@@ -1586,17 +1982,24 @@ class SourceBrowserFetchActivity : AppCompatActivity() {
     detachAndFinish(markCancelled = false, silent = true)
   }
 
-  private fun detachCurrentWebView(markCancelled: Boolean) {
+  private fun detachCurrentWebView(markCancelled: Boolean, markConfirmed: Boolean = false) {
     val session = attachedSession
     attachedSession = null
     if (session != null) {
-      if (markCancelled) {
+      if (markConfirmed) {
+        session.userConfirmed = true
+      } else if (markCancelled) {
         session.userCancelled = true
       }
       if (!session.destroyed) {
         runCatching {
           (session.webView.parent as? ViewGroup)?.removeView(session.webView)
           session.contextWrapper.baseContext = applicationContext
+        }
+        if (markCancelled) {
+          BrowserFetchSessionPool.pauseSessionIfIdle(session, forceImmediate = true)
+        } else {
+          BrowserFetchSessionPool.scheduleIdlePause(session)
         }
       }
     }
@@ -1605,8 +2008,8 @@ class SourceBrowserFetchActivity : AppCompatActivity() {
   internal fun detachAndFinish(markCancelled: Boolean, silent: Boolean = false) {
     if (detached) return
     detached = true
-    detachCurrentWebView(markCancelled)
     BrowserFetchSessionPool.onActivityDetached(this)
+    detachCurrentWebView(markCancelled = markCancelled, markConfirmed = false)
     if (!isFinishing && !isDestroyed) {
       finish()
       if (silent) {
@@ -1621,17 +2024,23 @@ class SourceBrowserFetchActivity : AppCompatActivity() {
     val session = attachedSession
     if (!detached && session != null && !session.destroyed && !isFinishing) {
       runCatching { session.webView.onPause() }
+      session.paused = true
     }
+  }
+
+  override fun onStop() {
+    val session = attachedSession
+    if (!detached && session != null && !session.destroyed && !isFinishing) {
+      BrowserFetchSessionPool.pauseActivitySession(session)
+    }
+    super.onStop()
   }
 
   override fun onResume() {
     super.onResume()
     val session = attachedSession
     if (!detached && session != null && !session.destroyed) {
-      runCatching {
-        session.webView.resumeTimers()
-        session.webView.onResume()
-      }
+      BrowserFetchSessionPool.resumeSession(session)
     }
   }
 

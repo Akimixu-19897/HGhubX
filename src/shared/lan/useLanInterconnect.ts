@@ -8,12 +8,15 @@ import {
 } from "../api/api";
 import { formatUserError } from "../api/errorFormat";
 import { N_, tr, trDynamic } from "../i18n";
-import { parseLanQrTarget } from "../lib/qrDecode";
+import { parseLanQrTarget, setKnownLocalLanIps } from "../lib/qrDecode";
 import { readLanBgSync, writeLanBgSync } from "../storage/storage";
 import { mergeAndSortLanPeers } from "./peers";
+import { setActiveLanSessionSnapshot } from "./activeSession";
 import {
   LAN_EVENTS,
+  type LanActiveSession,
   type LanConnectResult,
+  type LanCookiePushReport,
   type LanDeviceConfig,
   type LanDeviceKind,
   type LanDiscoveredPeer,
@@ -33,16 +36,12 @@ import {
   type LanSyncPayload,
   type LanSyncReceivedEvent,
   type LanSyncStateResult,
+  type SourceCookiesUpdatedEvent,
 } from "./types";
 
 const HIDDEN_STOP_DELAY_MS = 10_000;
 
-export type LanActiveSession = {
-  sessionId: string;
-  peer: LanDiscoveredPeer;
-  pairId?: string | null;
-  sas?: string | null;
-};
+export type { LanActiveSession };
 
 export type LanSyncSelection = {
   /** Include source-scoped watch history & favorites. Default `true`. */
@@ -75,6 +74,7 @@ export type UseLanInterconnectOptions = {
     meta?: { fromDeviceId?: string; fromName?: string },
   ) => void | string | Promise<void | string>;
   onSourcesChanged?: (event?: { importedCount: number; fromName?: string }) => void | Promise<void>;
+  onCookiesReceived?: (event: SourceCookiesUpdatedEvent) => void;
   onHandoffReceived?: (event: LanHandoffEvent) => void;
   legacy?: LanLegacySyncAdapter;
 };
@@ -111,8 +111,9 @@ export type LanInterconnectHandle = {
   loadCatalog: () => Promise<LanPeerCatalog | null>;
   pushSources: (
     sourceIds: string[],
-    opts?: { overwriteConflicts?: boolean; activateFirstIfNone?: boolean },
+    opts?: { overwriteConflicts?: boolean; activateFirstIfNone?: boolean; includeCookies?: boolean },
   ) => Promise<LanSourceTransferReport>;
+  pushSourceCookies: (sourceId: string) => Promise<LanCookiePushReport>;
   pullSources: (
     sourceIds: string[],
     opts?: { overwriteConflicts?: boolean },
@@ -212,6 +213,15 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
   activeSessionRef.current = activeSession;
   incomingRequestRef.current = incomingRequest;
   outgoingSasRef.current = outgoingSas;
+
+  useEffect(() => {
+    const ips = sessionInfo?.ips?.length
+      ? sessionInfo.ips
+      : sessionInfo?.ip
+        ? [sessionInfo.ip]
+        : [];
+    setKnownLocalLanIps(ips);
+  }, [sessionInfo]);
 
   const rebuildPeers = useCallback((
     nextDiscovered?: LanDiscoveredPeer[],
@@ -332,6 +342,9 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
     mountedRef.current = true;
     if (!enabled) {
       activeSessionRef.current = null;
+      if (!(configRef.current?.allowBackground ?? readLanBgSync())) {
+        setActiveLanSessionSnapshot(null);
+      }
       setSessionInfo(null);
       setActiveSession(null);
       setCatalog(null);
@@ -379,6 +392,7 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
         sas: ev.sas ?? null,
       };
       activeSessionRef.current = next;
+      setActiveLanSessionSnapshot(next);
       setActiveSession(next);
       setIncomingRequest(null);
       setOutgoingSas(null);
@@ -397,6 +411,7 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
         return;
       }
       activeSessionRef.current = null;
+      setActiveLanSessionSnapshot(null);
       setActiveSession(null);
       setCatalog(null);
       setOutgoingSas(null);
@@ -437,6 +452,15 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
     register<LanHandoffEvent>(LAN_EVENTS.handoff, (ev) => {
       setLastHandoff(ev);
       optionsRef.current.onHandoffReceived?.(ev);
+    });
+
+    register<SourceCookiesUpdatedEvent>(LAN_EVENTS.sourceCookiesUpdated, (ev) => {
+      if (!ev.fromLan) return;
+      const label = ev.sourceName?.trim() || ev.sourceId?.trim() || "";
+      if (label) {
+        setNotice(tr("lan.cookiesReceivedToast", label, ev.cookieCount));
+      }
+      optionsRef.current.onCookiesReceived?.(ev);
     });
 
     void startSession(gen);
@@ -492,6 +516,9 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
       window.removeEventListener("pagehide", onPageHide);
       for (const unlisten of unlisteners) {
         try { unlisten(); } catch { /* ignore */ }
+      }
+      if (!(configRef.current?.allowBackground ?? readLanBgSync())) {
+        setActiveLanSessionSnapshot(null);
       }
       void api.lanSessionStop({ keepBackground: true }).catch(() => {});
     };
@@ -588,6 +615,7 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
           sas: res.sas ?? null,
         };
         activeSessionRef.current = next;
+        setActiveLanSessionSnapshot(next);
         if (mountedRef.current) setActiveSession(next);
         await loadCatalogFor(res.sessionId).catch(() => null);
         if (res.pairId) {
@@ -611,7 +639,7 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
     rawInput: string,
     opts?: { code?: string; wantRemember?: boolean },
   ): Promise<LanConnectResult> => {
-    const target = parseLanQrTarget(rawInput);
+    const target = parseLanQrTarget(rawInput, sessionInfoRef.current?.ips);
     if (!target) {
       const err = new Error(tr("error.lanInvalidAddressOrQr"));
       if (mountedRef.current) setError(err.message);
@@ -686,6 +714,7 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
           sas: res.sas ?? null,
         };
         activeSessionRef.current = next;
+        setActiveLanSessionSnapshot(next);
         if (mountedRef.current) setActiveSession(next);
         await loadCatalogFor(res.sessionId).catch(() => null);
         if (res.pairId) {
@@ -733,6 +762,7 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
   const disconnect = useCallback(async () => {
     const sid = activeSessionRef.current?.sessionId;
     activeSessionRef.current = null;
+    setActiveLanSessionSnapshot(null);
     if (mountedRef.current) {
       setActiveSession(null);
       setCatalog(null);
@@ -756,7 +786,7 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
 
   const pushSources = useCallback(async (
     sourceIds: string[],
-    opts?: { overwriteConflicts?: boolean; activateFirstIfNone?: boolean },
+    opts?: { overwriteConflicts?: boolean; activateFirstIfNone?: boolean; includeCookies?: boolean },
   ): Promise<LanSourceTransferReport> => {
     const sid = activeSessionRef.current?.sessionId;
     if (!sid) throw new Error(tr("error.lanNotConnected"));
@@ -773,6 +803,21 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
       if (mountedRef.current) setBusy(false);
     }
   }, [loadCatalogFor]);
+
+  const pushSourceCookies = useCallback(async (sourceId: string): Promise<LanCookiePushReport> => {
+    const sid = activeSessionRef.current?.sessionId;
+    if (!sid) throw new Error(tr("error.lanNotConnected"));
+    setBusy(true);
+    setError("");
+    try {
+      return await api.lanPushSourceCookies(sid, sourceId);
+    } catch (err) {
+      if (mountedRef.current) setError(errorMessage(err));
+      throw err;
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  }, []);
 
   const pullSources = useCallback(async (
     sourceIds: string[],
@@ -890,6 +935,7 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
     disconnect,
     loadCatalog,
     pushSources,
+    pushSourceCookies,
     pullSources,
     syncSelected,
     unpairPeer,
